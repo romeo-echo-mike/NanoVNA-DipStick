@@ -732,7 +732,7 @@ static const char *dt_help_text(uint8_t view) {
   case V_SIGGEN:   return "#SIGNAL GENERATOR\nSends a steady carrier out of PORT 1 from 50 kHz to 3 GHz, for testing receivers, mixers and stages.\nTap Frequency to type a value, or use STEP and " MINUS " / + to tune.\n"
                           "#SAFETY\nUse an attenuator when feeding a sensitive receiver input.";
   case V_DIAG:     return "#RF SELF TEST\nChecks the crystal clock, Si5351, ADC sampler and battery voltage, then measures internal signal levels at 10 MHz and 200 MHz.\n"
-                          "#LEVELS\nLeave PORT 1 and PORT 2 open during the test. REF, AUX and P1 should sit well above the " MINUS "45 dB floor, while P2 reads low.";
+                          "#LEVELS\nLeave PORT 1 and PORT 2 open. REF and P1 should read above " MINUS "50 dB, while AUX (internal 50 " OHM " load) and P2 read much lower.";
 #endif
   }
   return NULL;
@@ -1393,12 +1393,13 @@ static void dt_build_model(void) {
         dt_cat(dt_fmt_uint(q, (uint32_t)vb), " dB");
         M.items[3 + i].value = dg[3 + i];
       }
-      M.items[3].value_good = g->ref10 > -45.0f && g->aux10 > -45.0f; M.items[3].value_warn = !M.items[3].value_good;
-      M.items[4].value_good = g->p1_10 > -45.0f; M.items[4].value_warn = !M.items[4].value_good;
-      M.items[5].value_good = g->ref200 > -50.0f && g->aux200 > -50.0f; M.items[5].value_warn = !M.items[5].value_good;
+      M.items[3].value_good = g->ref10 > -50.0f && g->aux10 < g->ref10 - 10.0f; M.items[3].value_warn = !M.items[3].value_good;
+      M.items[4].value_good = g->p1_10 > -50.0f; M.items[4].value_warn = !M.items[4].value_good;
+      M.items[5].value_good = g->ref200 > -50.0f && g->aux200 < g->ref200 - 10.0f; M.items[5].value_warn = !M.items[5].value_good;
       M.items[6].value_good = g->p1_200 > -50.0f; M.items[6].value_warn = !M.items[6].value_good;
-      bool pass = g->xtal_ok && g->si_ok && g->adc_ok && g->ref10 > -45.0f && g->aux10 > -45.0f &&
-                  g->p1_10 > -45.0f && g->ref200 > -50.0f && g->aux200 > -50.0f && g->p1_200 > -50.0f;
+      bool pass = g->xtal_ok && g->si_ok && g->adc_ok &&
+                  M.items[3].value_good && M.items[4].value_good &&
+                  M.items[5].value_good && M.items[6].value_good;
       M.note = U.diag_busy ? "Testing 10 MHz (Si5351) and 200 MHz (synthesizers)..."
                            : pass ? "PASS: clock, sampler, Si5351 and UHF synthesizers all show healthy levels."
                                   : "CHECK: one or more signal paths read low.";

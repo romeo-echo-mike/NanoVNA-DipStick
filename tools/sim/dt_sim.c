@@ -471,8 +471,8 @@ static void dt_hw_diag(dt_diag_t *d) {
   d->cpu_mhz = 168;
 #endif
   d->vbat_mv = 3950; d->xtal_ok = d->si_ok = d->adc_ok = 1;
-  d->ref10 = -12.0f; d->aux10 = -18.0f; d->p1_10 = -15.0f; d->p2_10 = -68.0f;
-  d->ref200 = -14.0f; d->aux200 = -20.0f; d->p1_200 = -16.0f; d->p2_200 = -64.0f;
+  d->ref10 = -38.0f; d->aux10 = -63.0f; d->p1_10 = -38.0f; d->p2_10 = -78.0f;
+  d->ref200 = -35.0f; d->aux200 = -63.0f; d->p1_200 = -35.0f; d->p2_200 = -84.0f;
 }
 #endif
 #include "../../vna_modules/dt_analyzer.c"

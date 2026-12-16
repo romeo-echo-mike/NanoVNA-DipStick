@@ -40,10 +40,12 @@ screen before installing: the Hardware line says `Rev.C` or `Rev.D`. See
 | ![Main menu](../doc/dt-fv2/menu.png) | ![Antenna Check](../doc/dt-fv2/antenna-check.png) | ![Charts](../doc/dt-fv2/charts.png) |
 
 Working: Antenna Check, Multi-band Scan, Tune Mode, Cable Check, Coax Test, the
-charts, the open / short / load calibration wizard, saved results, settings.
+charts, the open / short / load / thru calibration wizard, saved results,
+Custom range, PORT 2 (Loss / Gain, Filter Check, Choke Check), Signal Generator,
+RF Self-Test, brightness control, turning the screen over (`Screen: Flipped`),
+sound (`Off`, `Clicks`, `Tune SWR`), Safe Start (left key at power-on), and settings.
 
-Not yet: brightness control (the backlight is full on), USB, PORT 2 (S21),
-turning the screen over.
+Not yet: USB.
 
 ## Installing, and going back
 
@@ -133,7 +135,7 @@ The result is `NANOVNA_F_V2/build/NanoVNA-FV2_DipStick-<version>.bin`, for Rev.D
 
 **Rev.C** has a different processor (64 KB RAM) and screen, so it needs its own
 build: `make -C NANOVNA_F_V2 REVC=1`, giving `NanoVNA-FV2-RevC_DipStick-<version>.bin`.
-It has been tested on one unit (screen ID `008000`). Do not mix the two files up.
+It has been tested on units with screen IDs `004000` and `008000`. Do not mix the two files up.
 It leaves the screen as the bootloader set it up, so *Other screens* above does
 not apply to it. It keeps its settings at `0x0803C000` to `0x08046FFF`, inside the program area:
 the stock firmware overwrites them. So after going from stock to DipStick, redo
@@ -142,7 +144,7 @@ keeps both.
 
 | File | What it is |
 |---|---|
-| `dipstick.c` | The firmware under the screens: sweeps, one-port calibration, storage, keys, touch. It supplies the NanoVNA-D names that `dt_ui.c` and `dt_analyzer.c` are written against |
+| `dipstick.c` | The firmware under the screens: sweeps, calibration (`S11` and `THRU`/`S21`), storage, keys, touch, audio cues, Signal Generator and RF Self-Test hooks |
 | `hw.c` | Board support: clock, screen, keys, touch, battery, flash |
 | `rf.c` | Signal source, receiver switching and sampling |
 | `rf_v3.c` | The same for the NanoVNA-F V3 (experimental, see below) |
@@ -237,7 +239,8 @@ firmware's settings `0x08048000` to `0x0807FFFF`, second bank `0x08080000` (512 
 |---|---|
 | Keys left / middle / right (pressed = high) | PC9 / PC8 / PC7 |
 | LCD data, control | FSMC: PD0, 1, 4, 5, 7, 8, 9, 10, 11, 14, 15 and PE7 to PE15 |
-| LCD reset / backlight (timer 1 channel 3) | PD13 / PA10 |
+| LCD reset | PD13 |
+| Backlight (timer 2 channel 3) / buzzer (timer 1 channel 3) | PA2 / PA10 |
 | Touch SCK / MISO / MOSI / select | PB3 / PB4 / PB5 / PD6 |
 | SPI flash select | PE1 |
 | Battery, half its voltage (ADC channel 10) | PC0 |
@@ -248,7 +251,7 @@ firmware's settings `0x08048000` to `0x0807FFFF`, second bank `0x08080000` (512 
 | Source select: Si5351 / synthesizers | PA7 = 1, PB1 = 0 / PA7 = 0, PB1 = 1 |
 | Receiver gain, two bits | PC1, PC2 |
 | Receiver input: reflection bridge / PORT 2 | PA5 = 1, PB0 = 0 / PA5 = 0, PB0 = 1 |
-| Bridge: reference / test port / internal standard | PC3, PC4 = 0, 1 / 0, 0 / 1, 0 |
+| Bridge: reference / test port / internal 50 ohm standard | PC3, PC4 = 0, 1 / 0, 0 / 1, 0 |
 | Board version straps | PA1, PA3, PA4 |
 
 A reflection reading is the test-port reading divided by the reference reading,
