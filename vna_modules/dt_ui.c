@@ -49,7 +49,8 @@ void lcd_set_flip(bool flip);
 
 enum { V_MENU, V_CHECK, V_MULTI, V_GROUPS, V_BANDS, V_CAL_SETUP, V_CAL_STEP, V_CAL_DONE, V_SETTINGS, V_ABOUT, V_SAVED, V_TUNE, V_KEYPAD, V_CHART, V_CABLE, V_HELP, V_CABLE_TBL, V_COAXT, V_ADV,
        V_CUSTOM,     // V_CUSTOM: BANDS > Custom range (only with DT_CUSTOM_RANGE)
-       V_FILTER, V_CHOKE };   // Filter Check and Choke Check on PORT 2 (only with DT_S21)
+       V_FILTER, V_CHOKE,     // Filter Check and Choke Check on PORT 2 (only with DT_S21)
+       V_SIGGEN, V_DIAG };    // CW Signal Generator and RF Self-Test (DT_FV2_EXT)
 
 // Main menu entries
 // Cable Check coax types: velocity factor (typical; foam and solid versions differ)
@@ -81,7 +82,10 @@ static const struct { const char *name; freq_t f; } dt_loss_tbl[] = {
 // The main menu holds what a first-time user needs. Charts and tests that go deeper sit one
 // level down, under Advanced, so new ones never crowd the first screen.
 enum { M_CHECK, M_MULTI, M_TUNE, M_SWR, M_CABLE, M_SAVED, M_CAL, M_ADV, M_SETTINGS, M_COUNT };
-#ifdef DT_S21
+#ifdef DT_FV2_EXT
+enum { A_SMITH, A_RX, A_COAXT, A_LOSS, A_FILTER, A_CHOKE, A_SIGGEN, A_DIAG, A_COUNT };
+_Static_assert(DTM_FILT_NOSIG == DT_FILT_NOSIG && DTM_FILT_NOTCH == DT_FILT_NOTCH, "dt_screens.h has the filter types of nanovna.h");
+#elif defined(DT_S21)
 enum { A_SMITH, A_RX, A_COAXT, A_LOSS, A_FILTER, A_CHOKE, A_COUNT };   // the last three measure through PORT 2
 _Static_assert(DTM_FILT_NOSIG == DT_FILT_NOSIG && DTM_FILT_NOTCH == DT_FILT_NOTCH, "dt_screens.h has the filter types of nanovna.h");
 #else
@@ -92,7 +96,13 @@ enum { A_SMITH, A_RX, A_COAXT, A_COUNT };   // the SWR Chart is on the main menu
 #else
 #define DT_VERSION "DT-2.0"       // shown on the H4's About screen (keep main.c's "info" text in step)
 #endif
-#define DT_FV2_VERSION "V0.17"    // the NanoVNA-F V2 port's own version (the same number is in NANOVNA_F_V2/Makefile)
+#define DT_FV2_VERSION "V2.0"     // the NanoVNA-F V2 port's own version (the same number is in NANOVNA_F_V2/Makefile)
+#ifndef DT_FV2
+#define dt_sound_get()      0
+#define dt_sound_step()     do {} while (0)
+#define dt_sound_click()    do {} while (0)
+#define dt_sound_swr(s, o)  do { (void)(s); (void)(o); } while (0)
+#endif
 #if defined(DT_FV2)
 #ifdef DT_FV3                     // NanoVNA-F V3: its own version number (the same number is in NANOVNA_F_V2/Makefile)
 #undef DT_FV2_VERSION
@@ -125,11 +135,8 @@ static void dt_fv2_set_lcd(const uint8_t id[3]) {
 #endif
 // Settings entries
 #if defined(DT_FV2)
-// NanoVNA-F V2: no SD card, no H4 generator chip, firmware goes in through its own
-// U-disk bootloader, and the screen has one way up. Entries past S_COUNT are never
-// listed (their code stays as is); they reuse S_COUNT's number on, so every index
-// stays inside M.items[].
-enum { S_THEME, S_JOG, S_TOUCH, S_REF, S_ITU, S_ABOUT, S_COUNT, S_BRIGHT = S_COUNT, S_SCREEN, S_GEN, S_BACKUP, S_RESTORE, S_DFU };
+// NanoVNA-F V2: no SD card, no H4 generator chip, firmware goes in through its own U-disk bootloader.
+enum { S_THEME, S_BRIGHT, S_SCREEN, S_JOG, S_SOUND, S_TOUCH, S_REF, S_ITU, S_ABOUT, S_COUNT };
 #elif defined(DT_V2)
 // V2_2: no dimmable backlight, no SD card, no H4 generator chip: those entries
 // sit past S_COUNT, so they are never listed (their code stays as is). They
@@ -185,7 +192,7 @@ static const dt_calrange_t dt_cal_ranges[] = {
 #endif
 #ifndef DT_CAL_WIDE
 #define DT_CAL_WIDE    DT_CAL_PRESETS          // every preset is an accurate range
-#define DT_CAL_SEL_BAND 3
+#define DT_CAL_SEL_BAND DT_CAL_PRESETS
 #define DT_CAL_EXACT(range) ((range) == DT_CAL_PRESETS)
 #endif
 
@@ -269,6 +276,12 @@ static struct {
   dt_filter_t fl;
   float fl_loss, fl_blk[3];
 #endif
+#ifdef DT_FV2_EXT
+  freq_t sg_freq;
+  uint8_t sg_step, sg_on;
+  dt_diag_t diag;
+  uint8_t diag_have, diag_busy;
+#endif
 } U;
 static char dt_cal_warn[64];                       // what dt_cal_start() found ("Replaces what " + band + " and others use. START again.")
 
@@ -347,7 +360,8 @@ static void dt_view_range(int b, freq_t *lo, freq_t *hi) {
   *hi = dt_band_hi(b) + m;
 }
 
-#ifndef DT_V2
+#if !defined(DT_V2) || defined(DT_FV2)
+// Where "This band only" saves;
 // The calibration's name beside band b (or the custom range): one made for just that band, with
 // This band only, reads BAND ONLY. It used to read "SLOT 5", which told nobody what it was.
 static const char *dt_cal_label(int slot, int b) {
@@ -367,7 +381,16 @@ static float dt_cx_len_m(void);
 static bool dt_cx_vf_ok(void);
 static void dt_go(uint8_t view, uint8_t sel) {
   if (view != U.view) DT_LOG("view %d -> %d", U.view, view);
-  if (U.view == V_TUNE && view != V_TUNE && view != V_KEYPAD && view != V_HELP) dt_tune_leave();   // keypad and help stay in Tune Mode
+  if (U.view == V_TUNE && view != V_TUNE && view != V_KEYPAD && view != V_HELP) {
+    dt_sound_swr(0, false);
+    dt_tune_leave();   // keypad and help stay in Tune Mode
+  }
+#ifdef DT_FV2_EXT
+  if (U.view == V_SIGGEN && view != V_SIGGEN && view != V_KEYPAD && view != V_HELP) {
+    if (U.sg_on) { U.sg_on = 0; dt_hw_siggen(0, false); }
+    if (dt_band >= 0) dt_select_band(dt_band);
+  }
+#endif
 #ifdef DT_S21
   // Loss / Gain sweeps its own range with its own calibration: leaving it (not for its help page)
   // puts the band back as Antenna Check has it
@@ -591,8 +614,16 @@ static const char *const dt_menu_notes[] = {
   "Length, loss and open or shorted far end of a coax run. Leave the far end open.",
   "Results you saved in Antenna Check. Lay one over a live sweep to see what changed.",
   "Step-by-step open, short and load calibration on PORT 1.",
+#ifdef DT_FV2_EXT
+  "Charts, Coax Test, PORT 2 tools, Signal Generator and RF Self-Test.",
+  "Theme, brightness, screen orientation, jog direction, sound and touch calibration.",
+#elif defined(DT_FV2)
+  "The Smith and R + jX charts and Coax Test, for when you want more than SWR.",
+  "Theme, brightness, screen orientation, jog direction, touch calibration and reference.",
+#else
   "The Smith and R + jX charts and Coax Test, for when you want more than SWR.",
   "Theme, brightness, screen orientation, jog direction, touch calibration and SD backup.",
+#endif
 };
 _Static_assert(sizeof dt_menu_notes / sizeof dt_menu_notes[0] == M_COUNT, "one note per main menu entry");
 static const char *const dt_adv_notes[] = {
@@ -604,6 +635,10 @@ static const char *const dt_adv_notes[] = {
   "Connect a filter between PORT 1 and PORT 2: what it passes, how much it loses and what it blocks.",
   "A common-mode choke between the two ports: how much it blocks on every HF band.",
 #endif
+#ifdef DT_FV2_EXT
+  "Steady CW test signal on PORT 1 from 50 kHz to 3 GHz, for testing receivers and stages.",
+  "Checks the clock, synthesizers, sampler, battery and receiver paths at 10 and 200 MHz.",
+#endif
 };
 _Static_assert(sizeof dt_adv_notes / sizeof dt_adv_notes[0] == A_COUNT, "one note per Advanced entry");
 
@@ -613,6 +648,9 @@ static const char *dt_help_text(uint8_t view) {
   case V_ADV:      return "#ADVANCED\nThe screens here go further than SWR: the Smith chart and R + jX across the band, each with a marker, and Coax Test for a cable's impedance.\n"
 #ifdef DT_S21
                           "#PORT 2\nLoss / Gain, Filter Check and Choke Check measure what gets from PORT 1 to PORT 2. They need the THRU step of the calibration, and ask for it.\n"
+#endif
+#ifdef DT_FV2_EXT
+                          "Signal Generator puts a CW tone on PORT 1; RF Self Test checks the hardware.\n"
 #endif
                           "Nothing here is needed to check an antenna. Antenna Check does that. Hold the push, or press MENU, to return to the main menu.";
   case V_MENU:     return
@@ -657,13 +695,17 @@ static const char *dt_help_text(uint8_t view) {
                           "Two short clip leads will do. For a choke wound with two wires, join both wires together at each end.\n"
                           "Select a band to see its curve in Loss / Gain.";
 #endif
-  case V_CHART:
 #ifdef DT_S21
+  case V_CHART:
     if (U.chart == DT_CHART_LOSS)
                    return "#LOSS / GAIN\nWhat gets from PORT 1 to PORT 2, in dB: 0 is everything, " MINUS "20 is a hundredth of the power. Above 0 is gain. For filters, attenuators, cable loss and chokes.\n"
                           "Roll the jog to move the marker or tap the chart. WIDE shows from a third of the band's frequency to three times it, BAND the band itself. FILTER reads the curve for you.\n"
                           "#THRU\nThe ports must be calibrated together once: join PORT 1 to PORT 2 with the cables you will use, and nothing between. THRU asks for it.\n"
+#ifdef DT_FV2
+                          "This unit cannot tell less than about " MINUS "60 dB from nothing.";
+#else
                           "The H4 cannot tell less than about " MINUS "60 dB from nothing (less above 300 MHz).";
+#endif
 #endif
                    return "#CHARTS\nSWR, Smith and R + jX across the band. Roll the jog to move the marker or tap the chart; its readings are at the top.\nPush the jog or press CHART for the next chart. The arrows step bands.\n"
                           "On the Smith chart the green circle is SWR 2:1: inside it is under 2.";
@@ -672,16 +714,26 @@ static const char *dt_help_text(uint8_t view) {
   case V_CUSTOM:   return "#CUSTOM RANGE\nA band of your own, for a frequency that is not in the lists. Tap Start and End to type them, then Use this range.\n"
                           "Antenna Check, the charts and Tune Mode then work on it, and the sweep shows exactly what you typed.\n"
                           "#CALIBRATION\nIt uses a calibration that covers the whole range. If none does, Calibrate opens, with This band only for just this range.\n"
+#ifdef DT_CAL_EVERYTHING
                           "Or calibrate Everything once: any range from 1.5 to 1000 MHz then opens without that, with rough readings.\n"
+#endif
                           "One range is kept, also when the unit is off. In Antenna Check the arrows step to the amateur band above or below it.";
 #endif
   case V_SETTINGS: return "#SETTINGS\nReference 75 " OHM " is for TV coax and 75 " OHM " antennas: SWR and the Smith chart are worked out against 75 " OHM ". Calibrate with your normal 50 " OHM " LOAD as usual.\n"
                           "#ITU REGION\nPicks the IARU band plan for Antenna Check MODE targets and for band edges that differ by region (40m, 80m, 160m, 2m, 70cm). Region 2 is the Americas default.\n"
                           "#TOUCH CALIBRATION\nUse the stylus or a fingernail, not a fingertip, or taps land a little off.\n"
-#ifndef DT_V2
+#ifdef DT_FV2
+                          "#SOUND\nClicks beeps on presses. Tune SWR plays a live tone that drops as SWR improves."
+#elif !defined(DT_V2)
                           "#SD CARD\nBack up to SD copies every calibration to the card's DIPSTICK folder."
 #endif
                           ;
+#ifdef DT_FV2_EXT
+  case V_SIGGEN:   return "#SIGNAL GENERATOR\nSends a steady carrier out of PORT 1 from 50 kHz to 3 GHz, for testing receivers, mixers and stages.\nTap Frequency to type a value, or use STEP and " MINUS " / + to tune.\n"
+                          "#SAFETY\nUse an attenuator when feeding a sensitive receiver input.";
+  case V_DIAG:     return "#RF SELF TEST\nChecks the crystal clock, Si5351, ADC sampler and battery voltage, then measures internal signal levels at 10 MHz and 200 MHz.\n"
+                          "#LEVELS\nLeave PORT 1 and PORT 2 open during the test. REF, AUX and P1 should sit well above the " MINUS "45 dB floor, while P2 reads low.";
+#endif
   }
   return NULL;
 }
@@ -732,7 +784,12 @@ static void dt_build_model(void) {
     break;
   }
   case V_ADV: {
-#ifdef DT_S21
+#ifdef DT_FV2_EXT
+    static const char *const labels[A_COUNT] = {"Smith Chart", "R + jX Chart", "Coax Test", "Loss / Gain", "Filter Check", "Choke Check", "Signal Generator", "RF Self-Test"};
+    M.items[A_LOSS].value = M.items[A_FILTER].value = M.items[A_CHOKE].value = "PORT 2";
+    M.items[A_SIGGEN].value = U.sg_on ? "ON" : "PORT 1";
+    M.items[A_DIAG].value = "check";
+#elif defined(DT_S21)
     static const char *const labels[A_COUNT] = {"Smith Chart", "R + jX Chart", "Coax Test", "Loss / Gain", "Filter Check", "Choke Check"};
     M.items[A_LOSS].value = M.items[A_FILTER].value = M.items[A_CHOKE].value = "PORT 2";
 #else
@@ -950,7 +1007,7 @@ static void dt_build_model(void) {
     M.screen = DT_SCR_LIST; M.title = "SETTINGS";
     M.items[S_THEME].label = "Theme";               M.items[S_THEME].value = dt_themes[M.theme].name;
     M.items[S_BRIGHT].label = "Brightness";         M.items[S_BRIGHT].value = bright;
-#ifdef DT_V2
+#if defined(DT_V2) && !defined(DT_FV2)
     // The SAA-2N's panel sits the other way round from the H4's: its upright
     // view is the alternative rotation, which the V2 host sets as its default
     M.items[S_SCREEN].label = "Screen";             M.items[S_SCREEN].value = (DT_CFG_FLAGS & DT_FLAG_ROT_ALT) ? "Normal" : "Flipped";
@@ -959,31 +1016,38 @@ static void dt_build_model(void) {
 #endif
     M.items[S_JOG].label = "Jog direction";         M.items[S_JOG].value = (DT_CFG_FLAGS & DT_FLAG_JOG_REV) ? "Reversed" : "Normal";
 #ifdef DT_FV2
+    { static const char *const snd[3] = {"Off", "Clicks", "Tune SWR"};
+      M.items[S_SOUND].label = "Sound";             M.items[S_SOUND].value = snd[dt_sound_get() % 3]; }
     M.items[S_TOUCH].label = "Touch calibration";   M.items[S_TOUCH].value = "3 crosses";
 #else
     M.items[S_TOUCH].label = "Touch calibration";   M.items[S_TOUCH].value = "landscape";
-#endif
     M.items[S_BACKUP].label = "Back up to SD";       M.items[S_BACKUP].value = U.sel == S_BACKUP && U.sd_msg ? U.sd_msg : "calibrations";
     M.items[S_RESTORE].label = "Restore from SD";    M.items[S_RESTORE].value = U.sd_armed ? "press again" :
                                                      U.sel == S_RESTORE && U.sd_msg ? U.sd_msg : "replaces slots";
     M.items[S_RESTORE].value_warn = U.sd_armed;
-    M.items[S_REF].label = "Reference";             M.items[S_REF].value = (DT_CFG_FLAGS & DT_FLAG_Z75) ? "75 " OHM : "50 " OHM;
-    M.items[S_ITU].label = "ITU region";            M.items[S_ITU].value = dt_itu_name(dt_itu);
     { static const char *const gen[3] = {"Si5351", "MS5351", "SWC5351"};
       M.items[S_GEN].label = "Generator chip";      M.items[S_GEN].value = gen[config._band_mode < 3 ? config._band_mode : 0]; }
     M.items[S_DFU].label = "Firmware update";       M.items[S_DFU].value = U.dfu_armed ? "press again" : "DFU mode";
     M.items[S_DFU].value_warn = U.dfu_armed;
+#endif
+    M.items[S_REF].label = "Reference";             M.items[S_REF].value = (DT_CFG_FLAGS & DT_FLAG_Z75) ? "75 " OHM : "50 " OHM;
+    M.items[S_ITU].label = "ITU region";            M.items[S_ITU].value = dt_itu_name(dt_itu);
     M.items[S_ABOUT].label = "About";
     M.n_items = S_COUNT;
-    M.note = U.sel == S_BACKUP || U.sel == S_RESTORE
+    M.note =
+#ifdef DT_FV2
+             U.sel == S_SOUND ? "Key clicks, plus a live pitch in Tune Mode that drops as SWR improves." :
+#else
+             U.sel == S_BACKUP || U.sel == S_RESTORE
            ? "Calibrations go to the card's DIPSTICK folder, one file per slot. Restore puts them back."
            : U.sel == S_GEN ? "Must match the H4's oscillator chip (most new ones are MS5351). Wrong = bad readings above 300 MHz."
-           : U.sel == S_DFU ? "Press twice: the screen goes dark, ready for a new firmware over USB. Switch off and on to cancel."
-           : U.sel == S_REF ? "75 " OHM " for TV coax and 75 " OHM " antennas. Calibrate with the usual 50 " OHM " LOAD."
+           : U.sel == S_DFU ? "Press twice: the screen goes dark, ready for a new firmware over USB. Switch off and on to cancel." :
+#endif
+             U.sel == S_REF ? "75 " OHM " for TV coax and 75 " OHM " antennas. Calibrate with the usual 50 " OHM " LOAD."
            : U.sel == S_ITU ? "IARU Region 1 Europe/Africa, 2 Americas, 3 Asia-Pacific. Sets Antenna Check MODE targets and band edges."
            : U.sel == S_TOUCH ? "Use the stylus or a fingernail, not a fingertip. A fingertip gives a rough calibration, and taps then land a little off."
 #if defined(DT_FV2)
-           : "CHANGE steps through each setting. Jog direction swaps what the left and right keys do.";
+           : "CHANGE steps through each setting. Screen turns it upside down; Jog swaps left and right keys.";
 #elif defined(DT_V2)
            : "CHANGE steps through each setting. Screen: change it if the picture is upside down.";
 #else
@@ -1253,6 +1317,13 @@ static void dt_build_model(void) {
     M.kp_err = U.kp_err;
     if (U.kp_target) dt_set_keys("BACK", "RESET", "kHz", "MHz");      // RESET: the target back to the MODE's frequency
     else             dt_set_keys("BACK", "kHz", "MHz", NULL);
+#ifdef DT_FV2_EXT
+    if (U.kp_target == 4) {
+      M.title = "ENTER FREQUENCY";
+      dt_set_keys("BACK", "kHz", "MHz", NULL);
+      break;
+    }
+#endif
 #ifdef DT_CUSTOM_RANGE
     if (U.kp_target >= 2) {                        // Custom range: its start or its end
       M.title = U.kp_target == 2 ? "ENTER START" : "ENTER END";
@@ -1260,6 +1331,87 @@ static void dt_build_model(void) {
     }
 #endif
     break;
+#ifdef DT_FV2_EXT
+  case V_SIGGEN: {
+    static char ftxt[20];
+    static const char *const st[DT_TUNE_STEPS] = {"100 Hz", "1 kHz", "10 kHz", "100 kHz", "1 MHz"};
+    M.screen = DT_SCR_LIST; M.title = "SIGNAL GENERATOR";
+    if (U.sg_freq < 100000000U) {
+      uint32_t d = (U.sg_freq + 50U) / 100U;
+      char *p = dt_fmt_uint(ftxt, d / 10000U);
+      uint32_t r = d % 10000U;
+      *p++ = '.';
+      *p++ = (char)('0' + r / 1000U % 10U); *p++ = (char)('0' + r / 100U % 10U);
+      *p++ = (char)('0' + r / 10U % 10U);   *p++ = (char)('0' + r % 10U);
+      dt_cat(p, " MHz");
+    } else dt_cat(dt_fmt_mhz3(ftxt, U.sg_freq), " MHz");
+    M.items[0].label = "Output (PORT 1)"; M.items[0].value = U.sg_on ? "ON" : "OFF";
+    M.items[0].value_good = U.sg_on; M.items[0].value_warn = !U.sg_on;
+    M.items[1].label = "Frequency";       M.items[1].value = ftxt;
+    M.items[2].label = "Step";            M.items[2].value = st[U.sg_step % DT_TUNE_STEPS];
+    M.items[3].label = "Source";
+#ifdef RF_LF_LIMIT
+    M.items[3].value = U.sg_freq < RF_LF_LIMIT ? "Si5351" : "Synthesizer";
+#else
+    M.items[3].value = U.sg_freq < 135000000U ? "Si5351" : "Synthesizer";
+#endif
+    M.n_items = 4; M.sel = 1;
+    M.note = U.sg_on ? "Continuous signal is ON at PORT 1. Tap Frequency to type one, or press OFF to stop."
+                     : "Continuous CW test signal on PORT 1. Tap Frequency to type one, then press ON.";
+    dt_set_keys("BACK", "STEP", MINUS, "+");
+    M.keys[4] = U.sg_on ? "OFF" : "ON";
+    break;
+  }
+  case V_DIAG: {
+    static char dg[7][22];
+    const dt_diag_t *g = &U.diag;
+    M.screen = DT_SCR_LIST; M.title = "RF SELF-TEST";
+    M.items[0].label = "Clock / CPU";
+    M.items[1].label = "Si5351 / Sampler";
+    M.items[2].label = "Battery";
+    M.items[3].label = "10 MHz REF / AUX";
+    M.items[4].label = "10 MHz P1 / P2";
+    M.items[5].label = "200 MHz REF / AUX";
+    M.items[6].label = "200 MHz P1 / P2";
+    if (U.diag_have) {
+      char *p = dt_cat(dg[0], g->xtal_ok ? "OK  " : "FALLBACK  ");
+      dt_cat(dt_fmt_uint(p, g->cpu_mhz), " MHz");
+      M.items[0].value = dg[0]; M.items[0].value_good = g->xtal_ok; M.items[0].value_warn = !g->xtal_ok;
+      p = dt_cat(dg[1], g->si_ok ? "OK / " : "FAIL / ");
+      dt_cat(p, g->adc_ok ? "OK" : "FAIL");
+      M.items[1].value = dg[1]; M.items[1].value_good = g->si_ok && g->adc_ok; M.items[1].value_warn = !(g->si_ok && g->adc_ok);
+      dt_cat(dt_fmt_uint(dg[2], (uint32_t)(g->vbat_mv > 0 ? g->vbat_mv : 0)), " mV");
+      M.items[2].value = dg[2]; M.items[2].value_good = g->vbat_mv >= 3450; M.items[2].value_warn = g->vbat_mv < 3350;
+      float pair[4][2] = {{g->ref10, g->aux10}, {g->p1_10, g->p2_10}, {g->ref200, g->aux200}, {g->p1_200, g->p2_200}};
+      for (int i = 0; i < 4; i++) {
+        float a = pair[i][0], b = pair[i][1];
+        char *q = dg[3 + i];
+        int va = (int)(a >= 0 ? a + 0.5f : a - 0.5f), vb = (int)(b >= 0 ? b + 0.5f : b - 0.5f);
+        if (va < 0) { *q++ = '\x81'; va = -va; }
+        q = dt_cat(dt_fmt_uint(q, (uint32_t)va), " / ");
+        if (vb < 0) { *q++ = '\x81'; vb = -vb; }
+        dt_cat(dt_fmt_uint(q, (uint32_t)vb), " dB");
+        M.items[3 + i].value = dg[3 + i];
+      }
+      M.items[3].value_good = g->ref10 > -45.0f && g->aux10 > -45.0f; M.items[3].value_warn = !M.items[3].value_good;
+      M.items[4].value_good = g->p1_10 > -45.0f; M.items[4].value_warn = !M.items[4].value_good;
+      M.items[5].value_good = g->ref200 > -50.0f && g->aux200 > -50.0f; M.items[5].value_warn = !M.items[5].value_good;
+      M.items[6].value_good = g->p1_200 > -50.0f; M.items[6].value_warn = !M.items[6].value_good;
+      bool pass = g->xtal_ok && g->si_ok && g->adc_ok && g->ref10 > -45.0f && g->aux10 > -45.0f &&
+                  g->p1_10 > -45.0f && g->ref200 > -50.0f && g->aux200 > -50.0f && g->p1_200 > -50.0f;
+      M.note = U.diag_busy ? "Testing 10 MHz (Si5351) and 200 MHz (synthesizers)..."
+                           : pass ? "PASS: clock, sampler, Si5351 and UHF synthesizers all show healthy levels."
+                                  : "CHECK: one or more signal paths read low.";
+    } else {
+      for (int i = 0; i < 7; i++) M.items[i].value = "-";
+      M.note = U.diag_busy ? "Testing 10 MHz (Si5351) and 200 MHz (synthesizers)..."
+                           : "Leave PORT 1 and PORT 2 open, then press TEST.";
+    }
+    M.n_items = 7; M.sel = 0xFF; M.key_wide_last = 1;
+    dt_set_keys("BACK", U.diag_busy ? "TESTING" : "TEST", NULL, NULL);
+    break;
+  }
+#endif
 #ifdef DT_CUSTOM_RANGE
   case V_CUSTOM: {
     char *lo = dt_multi_txt[0], *hi = dt_multi_txt[1];   // "1234.567 MHz" each (the list screens' text rows, free here)
@@ -1373,6 +1525,13 @@ bool dt_ui_draw(uint16_t redraw) {
       DT_LOG("alive act%d v%d sweeps%u renders%u flushes%u", U.active, U.view, dt_dbg_sweeps, dt_dbg_renders, dt_dbg_flushes); } }
 #endif
   if (!U.active) return false;
+#if defined(DT_FV2) && defined(REDRAW_BATTERY)
+  if (redraw & REDRAW_BATTERY) {
+    static int8_t last_bat = -2;
+    int8_t b = dt_battery_pct();
+    if (b != last_bat) { last_bat = b; U.dirty = true; }
+  }
+#endif
   if ((redraw & REDRAW_PLOT) && !dt_sweep_fresh) {
     // What is swept changed (update_frequencies() asks for REDRAW_PLOT too) and no sweep of
     // it has completed: measured[] still holds the old one, so show nothing until it has
@@ -1391,7 +1550,9 @@ bool dt_ui_draw(uint16_t redraw) {
     }
     if (U.view == V_TUNE) {
       dt_tune_read(&U.tune_swr, &U.tune_r, &U.tune_x);
-      if (U.tune_swr < 50.0f && (!U.tune_best || U.tune_swr < U.tune_best)) U.tune_best = U.tune_swr;
+      bool open = U.tune_swr > 50.0f || U.tune_swr != U.tune_swr;
+      if (!open && (!U.tune_best || U.tune_swr < U.tune_best)) U.tune_best = U.tune_swr;
+      dt_sound_swr(U.tune_swr, !open);
       U.tune_have = 1;
       U.dirty = true;
     }
@@ -1534,8 +1695,12 @@ static uint8_t dt_cal_check(uint8_t step) {
     if (step == 1) {
       float sum2 = (o[0] + s[0]) * (o[0] + s[0]) + (o[1] + s[1]) * (o[1] + s[1]);
       float dif2 = (o[0] - s[0]) * (o[0] - s[0]) + (o[1] - s[1]) * (o[1] - s[1]);
-      if (sum2 <= 0.81f * dif2) continue;                              // |o + s| <= 0.9 |o - s|: not clearly wrong
       float mo2 = o[0] * o[0] + o[1] * o[1], ms2 = s[0] * s[0] + s[1] * s[1];
+#ifdef DT_V2
+      if (sum2 <= 0.81f * dif2 && mo2 <= 16.0f * ms2 && ms2 <= 16.0f * mo2) continue;
+#else
+      if (sum2 <= 0.81f * dif2) continue;                              // |o + s| <= 0.9 |o - s|: not clearly wrong
+#endif
       if (s[0] * o[0] + s[1] * o[1] > 0 && mo2 < 4 * ms2 && ms2 < 4 * mo2) votes_open++;   // the same part twice
       else if (ms2 < mo2) votes_load++;                                // this step read far smaller: a load
       else votes_open_load++;                                          // the OPEN step read far smaller
@@ -1549,6 +1714,9 @@ static uint8_t dt_cal_check(uint8_t step) {
           if (sum2 <= 0.16f * span2) votes_open++;                     // OPEN and SHORT were a clear pair: this is the OPEN again
           else votes_open_load++;                                      // not clear which of the two was wrong
         }
+#ifdef DT_V2
+        else if (dshort > 2.25f * span2) votes_open_load++;          // OPEN and LOAD were swapped
+#endif
       }
       else if (dshort < 0.0625f * span2) votes_short++;
       // Source match ES = (o' + s') / (o' - s'), with the LOAD taken off both. Any real bridge
@@ -1571,7 +1739,7 @@ static uint8_t dt_cal_check(uint8_t step) {
   return 0;
 }
 
-#ifndef DT_V2
+#if !defined(DT_V2) || defined(DT_FV2)
 // Where "This band only" saves; the preset ranges keep slots 0 to DT_CAL_PRESETS - 1. It used to
 // be DT_CAL_PRESETS + (band & 3), so 40m, 2m, 23cm and Airband shared one slot, and the first
 // band calibration usually replaced the stock calibration the import had just put there.
@@ -1620,7 +1788,7 @@ static void dt_cal_advance(void) {
   // All three done: compute and save
   cal_done();
   dt_cal_repair();                           // spikes where the generator changes mode
-#ifdef DT_V2
+#if defined(DT_V2) && !defined(DT_FV2)
   int slot = U.cal_range < DT_CAL_PRESETS ? dt_cal_ranges[U.cal_range].slot : DT_CAL_BAND_SLOT;
 #else
   int slot = U.cal_range < DT_CAL_PRESETS ? dt_cal_ranges[U.cal_range].slot : dt_band_only_slot(cal_frequency0, cal_frequency1);
@@ -1681,7 +1849,7 @@ static void dt_cal_start(uint8_t range) {
     if (range < DT_CAL_PRESETS) { lo = dt_cal_ranges[range].lo; hi = dt_cal_ranges[range].hi; s = dt_cal_ranges[range].slot; }
     else {                                         // the row is there only with a band chosen
       dt_view_range(dt_band, &lo, &hi);
-#ifdef DT_V2
+#if defined(DT_V2) && !defined(DT_FV2)
       s = DT_CAL_BAND_SLOT;
 #else
       s = dt_band_only_slot(lo, hi);
@@ -2276,6 +2444,37 @@ static void dt_cx_use_vf(void) {
   dt_go(V_CABLE, 0);
 }
 
+#ifdef DT_FV2_EXT
+static void dt_siggen_open(void) {
+  if (U.sg_freq < FREQUENCY_MIN || U.sg_freq > FREQUENCY_MAX) {
+    U.sg_freq = dt_band >= 0 ? dt_band_center(dt_band) : 14200000U;
+    if (U.sg_freq < FREQUENCY_MIN) U.sg_freq = FREQUENCY_MIN;
+    U.sg_step = U.sg_freq >= 100000000U ? 3 : 2;
+  }
+  U.sg_on = 0;
+  dt_hw_siggen(0, false);
+  dt_go(V_SIGGEN, 0);
+}
+static void dt_siggen_move(int dir) {
+  freq_t st = dt_tune_steps[U.sg_step % DT_TUNE_STEPS], f = U.sg_freq;
+  if (dir > 0 && f + st <= FREQUENCY_MAX) f += st;
+  if (dir < 0 && f >= FREQUENCY_MIN + st) f -= st;
+  if (f != U.sg_freq) {
+    U.sg_freq = f;
+    if (U.sg_on) dt_hw_siggen(U.sg_freq, true);
+    U.dirty = true;
+  }
+}
+static void dt_diag_run(void) {
+  U.diag_busy = 1;
+  dt_render();
+  dt_hw_diag(&U.diag);
+  U.diag_busy = 0; U.diag_have = 1;
+  last_button = 0;
+  U.dirty = true;
+}
+#endif
+
 static void dt_open_check(void);
 static void dt_back(void) {
   switch (U.view) {
@@ -2304,10 +2503,17 @@ static void dt_back(void) {
     case V_SAVED:     dt_go(V_MENU, M_SAVED); break;
     case V_TUNE:      dt_go(V_MENU, M_TUNE); break;
     case V_KEYPAD:
+#ifdef DT_FV2_EXT
+      if (U.kp_target == 4) { dt_go(V_SIGGEN, 0); break; }
+#endif
 #ifdef DT_CUSTOM_RANGE
       if (U.kp_target >= 2) { dt_go(V_CUSTOM, U.kp_target - 2); break; }
 #endif
       dt_go(U.kp_target ? V_CHECK : V_TUNE, 0); break;
+#ifdef DT_FV2_EXT
+    case V_SIGGEN:    dt_go(V_ADV, A_SIGGEN); break;
+    case V_DIAG:      dt_go(V_ADV, A_DIAG); break;
+#endif
 #ifdef DT_CUSTOM_RANGE
     case V_CUSTOM:    dt_go(V_GROUPS, DT_GROUPS); break;
 #endif
@@ -2561,15 +2767,23 @@ static freq_t dt_kp_value(uint32_t unit) {
   return hz > 0xFFFFFFFFULL ? 0 : (freq_t)hz;
 }
 
-#ifndef DT_V2
-// What was typed is under 10 kHz. dt_kp_value() gives 0 for a number too big to hold and for a
+#ifdef DT_FV2
+#define DT_KP_LOW_MSG  "Too low: 50 kHz or more"
+#else
+#define DT_KP_LOW_MSG  "Too low: 10 kHz or more"
+#endif
+#ifdef DT_V2
+#define DT_KP_HIGH_MSG "Too high for this unit"
+#else
+#define DT_KP_HIGH_MSG "Too high for the H4"
+#endif
+// What was typed is under DT_KP_MIN. dt_kp_value() gives 0 for a number too big to hold and for a
 // typed zero alike, and the zero used to be called "too high".
 static bool dt_kp_low(freq_t f) {
   if (f) return f < DT_KP_MIN;
   for (const char *s = U.kp; *s; s++) if (*s > '0') return false;
   return true;
 }
-#endif
 
 #ifdef DT_CUSTOM_RANGE
 // A TARGET typed outside the sweep on screen (DT-2.0): Antenna Check goes there instead of
@@ -2600,16 +2814,27 @@ static void dt_goto_freq(freq_t f) {
 
 static void dt_kp_enter(uint32_t unit) {
   freq_t f = dt_kp_value(unit);
+#ifdef DT_FV2_EXT
+  if (U.kp_target == 4) {
+    if (!U.kp[0]) { dt_go(V_SIGGEN, 0); return; }
+    if (f < DT_KP_MIN || f > FREQUENCY_MAX) {
+      U.kp_err = dt_kp_low(f) ? DT_KP_LOW_MSG : DT_KP_HIGH_MSG;
+      U.dirty = true;
+      return;
+    }
+    U.sg_freq = f;
+    while (U.sg_step > 0 && dt_tune_steps[U.sg_step] > f / 10) U.sg_step--;
+    if (U.sg_on) dt_hw_siggen(U.sg_freq, true);
+    dt_go(V_SIGGEN, 0);
+    return;
+  }
+#endif
 #ifdef DT_CUSTOM_RANGE
   if (U.kp_target >= 2) {                          // Custom range: its start (2) or its end (3)
     uint8_t row = (uint8_t)(U.kp_target - 2);
     if (!U.kp[0]) { dt_go(V_CUSTOM, row); return; }   // nothing typed: back unchanged
     if (f < DT_KP_MIN || f > FREQUENCY_MAX) {
-#ifdef DT_V2
-      U.kp_err = f && f < DT_KP_MIN ? "Too low: 10 kHz or more" : "Too high for this unit";
-#else
-      U.kp_err = dt_kp_low(f) ? "Too low: 10 kHz or more" : "Too high for the H4";
-#endif
+      U.kp_err = dt_kp_low(f) ? DT_KP_LOW_MSG : DT_KP_HIGH_MSG;
       U.dirty = true;
       return;
     }
@@ -2622,7 +2847,7 @@ static void dt_kp_enter(uint32_t unit) {
   if (U.kp_target) {                               // Antenna Check's TARGET: anywhere in the sweep on screen
     if (!U.kp[0]) { dt_go(V_CHECK, 0); return; }   // nothing typed: back unchanged
 #ifdef DT_CUSTOM_RANGE
-    if (f < DT_KP_MIN || f > FREQUENCY_MAX) { U.kp_err = dt_kp_low(f) ? "Too low: 10 kHz or more" : "Too high for the H4"; U.dirty = true; return; }
+    if (f < DT_KP_MIN || f > FREQUENCY_MAX) { U.kp_err = dt_kp_low(f) ? DT_KP_LOW_MSG : DT_KP_HIGH_MSG; U.dirty = true; return; }
     if (f < frequency0 || f > frequency1) { dt_goto_freq(f); return; }
 #else
     if (f < frequency0 || f > frequency1) { U.kp_err = "Outside this band's sweep"; U.dirty = true; return; }
@@ -2633,11 +2858,7 @@ static void dt_kp_enter(uint32_t unit) {
   }
   if (!U.kp[0]) { dt_go(V_TUNE, 0); return; }      // nothing typed: back unchanged
   if (f < DT_KP_MIN || f > FREQUENCY_MAX) {
-#ifdef DT_V2
-    U.kp_err = f && f < DT_KP_MIN ? "Too low: 10 kHz or more" : "Too high for this unit";
-#else
-    U.kp_err = dt_kp_low(f) ? "Too low: 10 kHz or more" : "Too high for the H4";
-#endif
+    U.kp_err = dt_kp_low(f) ? DT_KP_LOW_MSG : DT_KP_HIGH_MSG;
     U.dirty = true;
     return;
   }
@@ -2715,7 +2936,19 @@ static void dt_select(void) {
     else if (U.sel == A_FILTER) dt_s21_open(V_FILTER);
     else if (U.sel == A_CHOKE)  dt_s21_open(V_CHOKE);
 #endif
+#ifdef DT_FV2_EXT
+    else if (U.sel == A_SIGGEN) dt_siggen_open();
+    else if (U.sel == A_DIAG)   { dt_go(V_DIAG, 0); dt_diag_run(); }
+#endif
     break;
+#ifdef DT_FV2_EXT
+  case V_SIGGEN:
+    U.sg_on ^= 1; dt_hw_siggen(U.sg_freq, U.sg_on); U.dirty = true;
+    break;
+  case V_DIAG:
+    if (!U.diag_busy) dt_diag_run();
+    break;
+#endif
 #ifdef DT_S21
   case V_FILTER:                                   // jog push: the main key
     if (U.fl_busy) break;
@@ -2767,6 +3000,9 @@ static void dt_select(void) {
       case S_SCREEN: DT_CFG_FLAGS ^= DT_FLAG_ROT_ALT; dt_apply_rotation(); break;
       case S_JOG:    DT_CFG_FLAGS ^= DT_FLAG_JOG_REV; break;
       case S_TOUCH:  dt_touch_calibrate(); break;
+#ifdef DT_FV2
+      case S_SOUND:  dt_sound_step(); break;
+#endif
       case S_REF:    DT_CFG_FLAGS ^= DT_FLAG_Z75; break;
       case S_ITU: {
         int r = dt_itu >= DT_ITU_R3 ? DT_ITU_R1 : dt_itu + 1;
@@ -2775,6 +3011,7 @@ static void dt_select(void) {
         if (dt_band >= 0) dt_select_band(dt_band);   // refresh sweep to the region's band edges
         break;
       }
+#ifndef DT_FV2
       case S_GEN:    if (++config._band_mode >= 3) config._band_mode = 0;
                      si5351_set_band_mode(config._band_mode); break;
       case S_DFU:
@@ -2787,6 +3024,7 @@ static void dt_select(void) {
       case S_RESTORE:
         if (!U.sd_armed) { U.sd_armed = 1; U.sd_msg = NULL; U.dirty = true; return; }   // first press asks
         U.sd_armed = 0; dt_sd_result(dt_sd_restore(0), " restored"); U.dirty = true; return;
+#endif
       case S_ABOUT:  dt_go(V_ABOUT, 0); return;
     }
     dt_save_config();
@@ -2821,6 +3059,9 @@ static void dt_select(void) {
 
 static void dt_move(int dir) {
   if (U.view == V_TUNE) { dt_tune_move(dir); return; }
+#ifdef DT_FV2_EXT
+  if (U.view == V_SIGGEN) { dt_siggen_move(dir); return; }
+#endif
   if (U.view == V_COAXT) {                         // jog sets the real length
     if (U.cx_step != 0) return;
     int v = U.cx_len10 + (dir > 0 ? 1 : -1) * dt_cx_steps[U.cx_lstep % 3];
@@ -3006,6 +3247,12 @@ static void dt_key(int k) {
     break;
   case V_KEYPAD:
     if (k == 0) dt_back();
+#ifdef DT_FV2_EXT
+    else if (U.kp_target == 4) {                   // Signal Generator: BACK, kHz, MHz
+      if (k == 1) dt_kp_enter(1000);
+      if (k == 2) dt_kp_enter(1000000);
+    }
+#endif
 #ifdef DT_CUSTOM_RANGE
     else if (U.kp_target >= 2) {                   // Custom range: BACK, kHz, MHz
       if (k == 1) dt_kp_enter(1000);
@@ -3043,12 +3290,29 @@ static void dt_key(int k) {
         float lm = dt_cx_len_m();
         DT_CFG_FLAGS ^= DT_FLAG_METRES; dt_save_config();
         float v = (DT_CFG_FLAGS & DT_FLAG_METRES) ? lm : lm * 3.28084f;
-        U.cx_len10 = (int16_t)(v * 10.0f + 0.5f);
+        int n10 = (int)(v * 10.0f + 0.5f);
+        if (n10 > 9999) n10 = 9999;
+        if (n10 < 0) n10 = 0;
+        U.cx_len10 = (int16_t)n10;
         U.dirty = true;
       }
       if (k == 3 && use) dt_cx_use_vf();
     }
     break;
+#ifdef DT_FV2_EXT
+  case V_SIGGEN:
+    if (k == 0) dt_back();
+    if (k == 1) { U.sg_step = (U.sg_step + 1) % DT_TUNE_STEPS; U.dirty = true; }
+    if (k == 2) dt_siggen_move(-1);
+    if (k == 3) dt_siggen_move(1);
+    if (k == 4) { U.sg_on ^= 1; dt_hw_siggen(U.sg_freq, U.sg_on); U.dirty = true; }
+    break;
+  case V_DIAG:
+    if (U.diag_busy) break;
+    if (k == 0) dt_back();
+    if (k == 1) dt_diag_run();
+    break;
+#endif
   default:                                         // lists: BACK or MENU, UP, DOWN, SELECT
     if (k == 0) dt_back();
     if (k == 1) dt_move(-1);
@@ -3063,7 +3327,7 @@ static void dt_key(int k) {
 //------------------------------------------------------------------------------
 // Landscape touch coordinates (from the touch calibration) to portrait screen coordinates
 static void dt_touch_to_portrait(int lx, int ly, int *x, int *y) {
-  if (DT_CFG_FLAGS & DT_FLAG_ROT_ALT) { *x = ly; *y = LCD_WIDTH - 1 - lx; }
+  if (DT_CFG_FLAGS & DT_FLAG_ROT_ALT) { *x = ly; *y = DT_H - 1 - lx; }
   else                                { *x = LCD_HEIGHT - 1 - ly; *y = lx; }
 }
 
@@ -3083,13 +3347,22 @@ static void dt_touch(int lx, int ly) {
     if (k >= 0) dt_key(k);
     return;
   }
-#ifndef DT_V2
+#if !defined(DT_V2) || defined(DT_FV2)
   // Calibration steps: a tap on the highlighted step measures, as MEASURE and the jog push do.
   // The row carries a "now" arrow and looks like a button; a tap on it used to do nothing, and
   // a calibration that was tapped through instead of measured was never made.
   if (U.view == V_CAL_STEP && y >= DT_CAL_ROWS_Y + U.cal_step * DT_CAL_ROW_H && y < DT_CAL_ROWS_Y + (U.cal_step + 1) * DT_CAL_ROW_H) {
     if (U.cal_busy) return;
     if (U.cal_warn == 4 || U.cal_warn == 5) dt_cal_redo_open(); else dt_cal_measure();
+    return;
+  }
+#endif
+#ifdef DT_FV2_EXT
+  if (U.view == V_SIGGEN && y >= DT_STATUS_H) {
+    int row = (y - DT_STATUS_H) / DT_LIST_ROW_H;
+    if (row == 0) { U.sg_on ^= 1; dt_hw_siggen(U.sg_freq, U.sg_on); U.dirty = true; }
+    else if (row == 1) { U.kp[0] = 0; U.kp_err = NULL; U.kp_target = 4; dt_go(V_KEYPAD, 0); }
+    else if (row == 2) { U.sg_step = (U.sg_step + 1) % DT_TUNE_STEPS; U.dirty = true; }
     return;
   }
 #endif
@@ -3168,9 +3441,29 @@ static void dt_jog_hold(int d) {
   last_button_down_ticks = chVTGetSystemTimeX();
 }
 
+static bool dt_ui_needs_s21(void) {
+#ifdef DT_S21
+  return U.view == V_FILTER || U.view == V_CHOKE || (U.view == V_CHART && U.chart == DT_CHART_LOSS);
+#else
+  return false;
+#endif
+}
+
+static bool dt_ui_paused_sweep(void) {
+#ifdef DT_FV2_EXT
+  if (U.view == V_SIGGEN || U.view == V_DIAG) return true;
+#endif
+#ifdef DT_S21
+  return U.view == V_CHART && U.chart == DT_CHART_LOSS && U.s21_need != 0;
+#else
+  return false;
+#endif
+}
+
 static void dt_ui_input(void) {
   if (operation_requested & OP_LEVER) {
     uint16_t status = btn_check();
+    if (status & (EVT_BUTTON_SINGLE_CLICK | EVT_UP | EVT_DOWN)) dt_sound_click();
     if (status & EVT_BUTTON_SINGLE_CLICK) {
       if (btn_wait_release() == EVT_BUTTON_DOWN_LONG) dt_back();
       else if (U.view == V_CHECK) { dt_mode_cycle(1); U.dirty = true; }   // jog push: next MODE (hold or MENU: back)
@@ -3189,6 +3482,7 @@ static void dt_ui_input(void) {
   if (operation_requested & OP_TOUCH) {
     int status = touch_check();
     if (status == EVT_TOUCH_PRESSED) {
+      dt_sound_click();
       int lx, ly;
       touch_position(&lx, &ly);
       dt_touch(lx, ly);

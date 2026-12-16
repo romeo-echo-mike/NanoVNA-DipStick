@@ -37,6 +37,7 @@
 #define RCC_CIR     REG(0x40021008)
 #define RCC_AHBENR  REG(0x40021014)
 #define RCC_APB2ENR REG(0x40021018)
+#define RCC_APB1ENR REG(0x4002101C)
 #define RCC_MISC2   REG(0x40021054)   /* Artery: bits 5:4 = smooth clock switching */
 #define FLASH_ACR   REG(0x40022000)
 #define AFIO_MAPR   REG(0x40010004)
@@ -47,6 +48,21 @@
 #define FSMC_BCR1   REG(0xA0000000)
 #define FSMC_BTR1   REG(0xA0000004)
 #define FSMC_BWTR1  REG(0xA0000104)
+#define TIM1_CR1    REG(0x40012C00)
+#define TIM1_EGR    REG(0x40012C14)
+#define TIM1_CCMR2  REG(0x40012C1C)
+#define TIM1_CCER   REG(0x40012C20)
+#define TIM1_PSC    REG(0x40012C28)
+#define TIM1_ARR    REG(0x40012C2C)
+#define TIM1_CCR3   REG(0x40012C3C)
+#define TIM1_BDTR   REG(0x40012C44)
+#define TIM2_CR1    REG(0x40000000)
+#define TIM2_EGR    REG(0x40000014)
+#define TIM2_CCMR2  REG(0x4000001C)
+#define TIM2_CCER   REG(0x40000020)
+#define TIM2_PSC    REG(0x40000028)
+#define TIM2_ARR    REG(0x4000002C)
+#define TIM2_CCR3   REG(0x4000003C)
 #define LCD_CMD (*(volatile uint16_t *)0x60000000)
 #define LCD_DAT (*(volatile uint16_t *)0x60020000)
 
@@ -151,7 +167,7 @@ int hw_clock_init(void) {
 void hw_gpio_init(void) {
   RCC_APB2ENR |= 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);  /* AFIO, GPIOA-E */
   RCC_AHBENR |= 1 << 8;                                                    /* FSMC */
-  AFIO_MAPR = (AFIO_MAPR & ~(7u << 24)) | (2u << 24);   /* SWD on, JTAG off: frees PB3, PB4 */
+  AFIO_MAPR = (AFIO_MAPR & ~((7u << 24) | (3u << 8) | (3u << 6))) | (2u << 24);   /* SWD on, JTAG off, TIM2 PA0-3, TIM1 PA8-11 */
   /* Screen bus: D0-D15, NOE, NWE, NE1, A16 (RS) */
   static const uint8_t pd[] = {0, 1, 4, 5, 7, 8, 9, 10, 11, 14, 15};
   for (unsigned i = 0; i < sizeof pd; i++) pin_mode(GPIOD, pd[i], PM_AF50);
@@ -163,13 +179,19 @@ void hw_gpio_init(void) {
   /* Original NanoVNA-F: the backlight (PA2, dimmed by timer 2 in the stock firmware) is left exactly as
      the bootloader set it. PA10 is the buzzer: kept low. */
   PIN_LO(GPIOA, 10); pin_mode(GPIOA, 10, PM_OUT2);
-#elif defined(DT_FV3)
-  /* Backlight PA2 on (the stock firmware dims it with a timer; full on here). PA10 is the buzzer: kept low */
-  PIN_LO(GPIOA, 10); pin_mode(GPIOA, 10, PM_OUT2);
-  PIN_HI(GPIOA, 2); pin_mode(GPIOA, 2, PM_OUT2);
 #else
-  /* Backlight PA10 on */
-  PIN_HI(GPIOA, 10); pin_mode(GPIOA, 10, PM_OUT50);
+  /* Backlight PA2 on TIM2_CH3 (10 kHz PWM). PA10 is the passive buzzer (kept low until buzzer_tone) */
+  PIN_LO(GPIOA, 10); pin_mode(GPIOA, 10, PM_OUT2);
+  RCC_APB1ENR |= 1u;
+  pin_mode(GPIOA, 2, PM_AF50);
+  TIM2_CR1 = 0;
+  TIM2_PSC = cpu_hz / 1000000u - 1;
+  TIM2_ARR = 99;
+  TIM2_CCMR2 = 0x0068;
+  TIM2_CCER = 0x0100;
+  TIM2_CCR3 = 100;
+  TIM2_EGR = 1;
+  TIM2_CR1 = 0x81;
 #endif
   /* Keys PC7, PC8, PC9: inputs with pull-down */
   G_BSRR(GPIOC) = (1u << (7 + 16)) | (1u << (8 + 16)) | (1u << (9 + 16));
@@ -186,6 +208,7 @@ int buttons(void) {
 
 /* ---- screen ---- */
 static void lcd_reg(uint16_t r, uint16_t v) { LCD_CMD = r; LCD_DAT = v; }
+static void lcd_window(int x, int y, int w, int h);
 
 /* The screen's ID, read the way the stock firmware reads it (the bootloader shows the same six
    digits as "LCD:"). 00 40 00 is the panel this port was written on. */
@@ -258,7 +281,7 @@ void lcd_init(void) {
     lcd_read_id();
     uint8_t a = lcd_id[0], b = lcd_id[1], c = lcd_id[2];
     if (b == 0x82)                                LCD_SEND(lcd_nt_82);
-    else if (a == 0xA0 && b == 0x80)              LCD_SEND(lcd_nt_a0);
+    else if (a == 0xA0 && b == 0x80)              LCD_SEND(lcd_nt_default);
     else if (a == 0xB0 && b == 0x80 && c == 0x00) LCD_SEND(lcd_nt_b0);
     else if (a == 0x00 && b == 0x80 && c == 0x00) { if (lcd_alt) LCD_SEND(lcd_nt_alt); else LCD_SEND(lcd_nt_default); }
 #ifdef DT_FV3                                         /* the V3's stock firmware: first panel by its ID, this set for the rest */
@@ -271,6 +294,58 @@ void lcd_init(void) {
   lcd_reg(0x3600, 0x00);
   lcd_reg(0x3A00, 0x55);                              /* 16-bit colour */
   delay_ms(10);
+#ifndef DT_FV2_REVC
+  if (lcd_id[0] == 0xB0 && lcd_id[1] == 0x80 && lcd_id[2] == 0x00) {
+    lcd_window(0, 800, LCD_W, 54);                    /* 480 x 854 glass: clear the bottom strip */
+    for (int32_t n = (int32_t)LCD_W * 54; n > 0; n--) LCD_DAT = C_BG;
+  }
+#endif
+}
+
+void lcd_brightness(int pct) {
+#ifdef DT_F1
+  (void)pct;
+#else
+  if (pct < 10) pct = 10;
+  if (pct > 100) pct = 100;
+  TIM2_CCR3 = (uint32_t)pct;
+#endif
+}
+
+void lcd_set_orient(int flipped) {
+  lcd_reg(0x3600, flipped ? 0xC0 : 0x00);
+}
+
+void buzzer_tone(uint32_t hz) {
+#ifdef DT_F1
+  (void)hz;
+#else
+  if (!hz) {
+    TIM1_BDTR = 0;
+    TIM1_CR1 = 0;
+    TIM1_CCER = 0;
+    PIN_LO(GPIOA, 10);
+    pin_mode(GPIOA, 10, PM_OUT2);
+    return;
+  }
+  if (hz < 200u) hz = 200u;
+  if (hz > 5000u) hz = 5000u;
+  RCC_APB2ENR |= 1u << 11;
+  uint32_t arr = 1000000u / hz - 1u;
+  if (!(TIM1_CR1 & 1u) || TIM1_ARR != arr) {
+    TIM1_PSC = cpu_hz / 1000000u - 1u;
+    TIM1_ARR = arr;
+    TIM1_CCR3 = (arr + 1u) / 4u;
+    TIM1_CCMR2 = 0x0068;
+    TIM1_CCER = 0x0100;
+    TIM1_BDTR = 0x8000;
+    if (!(TIM1_CR1 & 1u)) {
+      TIM1_EGR = 1;
+      TIM1_CR1 = 0x81;
+    }
+    pin_mode(GPIOA, 10, PM_AF50);
+  }
+#endif
 }
 
 static void lcd_window(int x, int y, int w, int h) {
@@ -303,19 +378,19 @@ int text_width(const dt_font_t *f, const char *s) {
   return w;
 }
 
-/* alpha line buffer, so glyphs can overlap without erasing */
+/* alpha line buffer, so glyphs can overlap without erasing (two pixels a byte) */
 #define TBUF_PX (LCD_W * 48)
-#ifdef DT_FV2_REVC                   /* short of RAM: two pixels a byte */
+#ifdef DT_V2
+_Static_assert(TBUF_PX / 2 <= sizeof spi_buffer, "tbuf fits in spi_buffer");
+#define tbuf ((uint8_t *)spi_buffer)
+#else
 static uint8_t tbuf[TBUF_PX / 2];
+#endif
 #define TB_GET(i) tb_get(i)
 static int  tb_get(int i) { return (tbuf[i >> 1] >> ((i & 1) * 4)) & 15; }
 static void tb_max(int i, int a) {
   if (a > tb_get(i)) tbuf[i >> 1] = (uint8_t)(i & 1 ? (tbuf[i >> 1] & 0x0F) | (a << 4) : (tbuf[i >> 1] & 0xF0) | a);
 }
-#else
-static uint8_t tbuf[TBUF_PX];
-#define TB_GET(i) tbuf[i]
-#endif
 void text(int x, int y, const dt_font_t *f, uint16_t fg, uint16_t bg, int align, const char *s) {
   if (align == 1) x -= text_width(f, s) / 2;
   if (align == 2) x -= text_width(f, s);
@@ -340,11 +415,7 @@ void text(int x, int y, const dt_font_t *f, uint16_t fg, uint16_t bg, int align,
   if (bot > LCD_H) bot = LCD_H;
   int bw = rgt - lft, bh = bot - top;
   if (bw <= 0 || bh <= 0 || bw * bh > TBUF_PX) return;
-#ifdef DT_FV2_REVC
   memset(tbuf, 0, (size_t)(bw * bh + 1) / 2);
-#else
-  memset(tbuf, 0, (size_t)(bw * bh));
-#endif
   for (; *s; s++) {
     uint8_t ch = *s;
     if (ch < f->first || ch > f->last) continue;
@@ -359,12 +430,7 @@ void text(int x, int y, const dt_font_t *f, uint16_t fg, uint16_t bg, int align,
       for (int k = 0; k < run && pos < n; k++, pos++) {
         int px = gx + pos % w, py = gy + pos / w;
         if (px >= 0 && px < bw && py >= 0 && py < bh) {
-#ifdef DT_FV2_REVC
           tb_max(py * bw + px, a);
-#else
-          uint8_t *t = &tbuf[py * bw + px];
-          if (a > *t) *t = (uint8_t)a;
-#endif
         }
       }
     }
@@ -375,22 +441,25 @@ void text(int x, int y, const dt_font_t *f, uint16_t fg, uint16_t bg, int align,
 
 void lcd_blit_swapped(int x, int y, int w, int h, const uint16_t *px) {
   lcd_window(x, y, w, h);
+#ifdef DT_NATIVE_RGB565
+  for (int32_t n = (int32_t)w * h; n > 0; n--, px++) LCD_DAT = *px;
+#else
   for (int32_t n = (int32_t)w * h; n > 0; n--, px++) LCD_DAT = (uint16_t)((*px >> 8) | (*px << 8));
+#endif
 }
 
-/* ---- clock: timer 6 counts tenths of a millisecond, we add up the steps ---- */
-#define RCC_APB1ENR REG(0x4002101C)
+/* ---- clock: timer 6 counts quarter milliseconds (16.38 s wrap), we add up the steps ---- */
 #define TIM6_CR1    REG(0x40001000)
 #define TIM6_EGR    REG(0x40001014)
 #define TIM6_CNT    REG(0x40001024)
 #define TIM6_PSC    REG(0x40001028)
 #define TIM6_ARR    REG(0x4000102C)
-static uint32_t t_acc;       /* tenths of a millisecond since start */
+static uint32_t t_acc;       /* quarter milliseconds since start */
 static uint16_t t_last;
 void time_init(void) {
   RCC_APB1ENR |= 1u << 4;
   TIM6_CR1 = 0;
-  TIM6_PSC = cpu_hz / 10000u - 1;     /* the timer clock equals the core clock here */
+  TIM6_PSC = cpu_hz / 4000u - 1;      /* the timer clock equals the core clock here */
   TIM6_ARR = 0xFFFF;
   TIM6_EGR = 1;
   TIM6_CR1 = 1;
@@ -400,7 +469,8 @@ uint32_t now_ms(void) {
   uint16_t c = (uint16_t)TIM6_CNT;
   t_acc += (uint16_t)(c - t_last);
   t_last = c;
-  return t_acc / 10u;
+  IWDG_KR = 0xAAAA;
+  return t_acc / 4u;
 }
 
 /* ---- touch panel (XPT2046 type), bit-banged: SCK PB3, MISO PB4, MOSI PB5, CS PD6 ---- */

@@ -37,7 +37,7 @@
 
 #define XTAL     24000000u
 #define IF_HZ    150000u
-#define LF_LIMIT 135000000u      /* below this the Si5351 is the source */
+#define LF_LIMIT RF_LF_LIMIT     /* below this the Si5351 is the source */
 
 /* ---------------- Si5351 over bit-banged I2C ---------------- */
 #define SCL_H() PIN_HI(GPIOB, 8)
@@ -66,10 +66,19 @@ static int si_wn(uint8_t reg, const uint8_t *d, int n) {
 }
 static int si_w(uint8_t reg, uint8_t v) { return si_wn(reg, &v, 1); }
 
-static uint32_t gcd(uint32_t a, uint32_t b) { while (b) { uint32_t t = a % b; a = b; b = t; } return a; }
 static void reduce(uint32_t *num, uint32_t *den) {
-  if (*num) { uint32_t g = gcd(*num, *den); *num /= g; *den /= g; }
-  while (*den >= (1u << 20)) { *num >>= 1; *den >>= 1; }
+  uint32_t n = *num, d = *den, p0 = 0, q0 = 1, p1 = 1, q1 = 0;
+  if (!n) { *den = 1; return; }
+  for (;;) {
+    uint32_t a = d / n;
+    if (q1 + (uint64_t)a * q0 > 0xFFFFFu) { *num = p0; *den = q0; return; }
+    d -= a * n; p1 += a * p0; q1 += a * q0;
+    if (!d) { *num = p1; *den = q1; return; }
+    a = n / d;
+    if (q0 + (uint64_t)a * q1 > 0xFFFFFu) { *num = p1; *den = q1; return; }
+    n -= a * d; p0 += a * p1; q0 += a * q1;
+    if (!n) { *num = p0; *den = q0; return; }
+  }
 }
 /* the three numbers the chip wants for the ratio a + b/c */
 static void si_params(uint8_t *r, uint32_t a, uint32_t b, uint32_t c, uint8_t rdiv) {
@@ -84,21 +93,25 @@ static void si_pll(int pllb, uint32_t a, uint32_t b, uint32_t c) {
   uint8_t r[8]; si_params(r, a, b, c, 0);
   si_wn(pllb ? 34 : 26, r, 8);
 }
+static uint8_t si_ctrl[3];
 static void si_ms(int ch, int pllb, uint32_t a, uint32_t b, uint32_t c, uint8_t rdiv) {
   uint8_t r[8]; si_params(r, a, b, c, rdiv);
   si_wn((uint8_t)(42 + 8 * ch), r, 8);
-  si_w((uint8_t)(16 + ch), (uint8_t)(0x0C | (pllb ? 0x20 : 0) | (b == 0 ? 0x40 : 0)));   /* 2 mA drive */
+  uint8_t ctrl = (uint8_t)(0x0C | (pllb ? 0x20 : 0) | ((b == 0 && !(a & 1)) ? 0x40 : 0)); /* 2 mA drive */
+  if (si_ctrl[ch] != ctrl) { si_w((uint8_t)(16 + ch), ctrl); si_ctrl[ch] = ctrl; }
 }
 /* output = pllfreq / (a + b/c), PLL left alone */
 static void si_out_fixedpll(int ch, int pllb, uint32_t pllfreq, uint32_t freq, uint8_t rdiv) {
   uint32_t a = pllfreq / freq, num = pllfreq - a * freq, den = freq;
   reduce(&num, &den);
+  if (num == den) { num = 0; a++; }
   si_ms(ch, pllb, a, num, den, rdiv);
 }
 /* output = freq with a whole-number divider `div`; the PLL does the fine tuning */
 static void si_out_tunedpll(int ch, int pllb, uint32_t freq, uint32_t div) {
   uint32_t total = freq * div, a = total / XTAL, num = total - a * XTAL, den = XTAL;
   reduce(&num, &den);
+  if (num == den) { num = 0; a++; }
   si_pll(pllb, a, num, den);
   si_ms(ch, pllb, div, 0, 1, 0);
 }
@@ -108,12 +121,14 @@ static int8_t si_outputs = -1;   /* 1: outputs on */
 static void si_off(void) {
   if (si_outputs == 0) return;
   si_w(3, 0xFF); si_w(16, 0x80);
+  si_ctrl[0] = si_ctrl[1] = si_ctrl[2] = 0;
   si_outputs = 0;
 }
 static int si_init(void) {
   int ok = si_w(3, 0xFF);
   static const uint8_t pd[3] = {0x80, 0x80, 0x80};
   si_wn(16, pd, 3);
+  si_ctrl[0] = si_ctrl[1] = si_ctrl[2] = 0;
   si_w(183, 0xC0);                 /* crystal load */
   si_pll(0, 32, 0, 1);             /* both PLLs at 24 MHz x 32 = 768 MHz */
   si_pll(1, 32, 0, 1);
@@ -128,7 +143,7 @@ static void si_set(uint32_t freq) {
   uint8_t rdiv = 0; uint32_t mul = 1;
   if (freq <= 500000u) { rdiv = 0x60; mul = 64; }          /* extra divide by 64 */
   else if (freq <= 4000000u) { rdiv = 0x30; mul = 8; }     /* extra divide by 8 */
-  int band = freq <= 100000000u ? 0 : 1;
+  int band = freq <= 95000000u ? 0 : freq <= 100000000u ? 1 : 2;
   int changed = band != si_band || si_outputs != 1;
   if (changed) si_off();
   if (band == 0) {
@@ -136,9 +151,10 @@ static void si_set(uint32_t freq) {
     si_out_fixedpll(0, 0, XTAL * 32, ofreq * mul, rdiv);
     si_out_fixedpll(1, 0, XTAL * 32, freq * mul, rdiv);
   } else {
-    si_out_tunedpll(0, 0, ofreq, 6);
-    si_out_tunedpll(1, 1, freq, 6);
-    si_out_fixedpll(2, 1, freq * 6, 8000000u, 0);
+    uint32_t div = band == 1 ? 8 : 6;
+    si_out_tunedpll(0, 0, ofreq, div);
+    si_out_tunedpll(1, 1, freq, div);
+    si_out_fixedpll(2, 1, freq * div, 8000000u, 0);
   }
   if (changed) {
     si_w(177, 0xAC);               /* restart both PLLs */
@@ -174,7 +190,7 @@ static void syn_off(void) {
 }
 static void syn_set(uint32_t f) {
   uint32_t d = 0;                                   /* output divider 2^d: the VCO runs at 2.2 .. 4.4 GHz */
-  while (d < 6 && f <= (2200000000u >> d)) d++;
+  while (d < 6 && f + IF_HZ < (2200000000u >> d)) d++;
   uint32_t r4 = 0x00855034u | (d << 20) | (f >= 1200000000u ? 8 : 0);   /* more output level higher up */
   uint32_t k = (uint32_t)((((uint64_t)f << d) + SYN_STEP / 2) / SYN_STEP);
   for (int n = 0; n < 2; n++, k += (IF_HZ / SYN_STEP) << d) {           /* signal, then signal + 150 kHz */
@@ -244,12 +260,16 @@ static void hmc_init(void) {
 #endif
 
 /* ---------------- switches ---------------- */
-enum { SW_REF, SW_DUT, SW_AUX };
+enum { SW_REF, SW_DUT, SW_AUX, SW_PORT2 };
 static void sw_bridge(int s) {
-  PIN_SET(GPIOC, 3, s == SW_AUX);
-  PIN_SET(GPIOC, 4, s == SW_REF);
-  PIN_LO(GPIOB, 0);
-  PIN_HI(GPIOA, 5);
+  if (s == SW_PORT2) {
+    PIN_LO(GPIOC, 3); PIN_LO(GPIOC, 4);
+    PIN_LO(GPIOA, 5); PIN_HI(GPIOB, 0);
+  } else {
+    PIN_SET(GPIOC, 3, s == SW_AUX);
+    PIN_SET(GPIOC, 4, s == SW_REF);
+    PIN_LO(GPIOB, 0); PIN_HI(GPIOA, 5);
+  }
 }
 static void sw_source(uint32_t f) {
   if (f < LF_LIMIT) { PIN_HI(GPIOA, 7); PIN_LO(GPIOB, 1); }
@@ -265,13 +285,13 @@ static void sw_source(uint32_t f) {
 #ifdef DT_FV2_REVC
 #define CYCLE  5u                /* samples in one 150 kHz cycle */
 #define NBUF   1500u             /* multiple of CYCLE, so a buffer position also tells the phase */
-#define SETTLE 75u               /* samples to skip after moving a switch (100 us) */
+#define SETTLE 150u              /* samples to skip after moving a switch (200 us) */
 #else
 #define CYCLE  10u
 #define NBUF   3000u
-#define SETTLE 150u
+#define SETTLE 300u
 #endif
-static uint16_t adc_buf[NBUF];
+static volatile uint16_t adc_buf[NBUF];
 static uint32_t rd;
 static int adc_dead;
 #ifdef DT_FV2_REVC
@@ -376,15 +396,27 @@ int rf_init(void) {
   return flags;
 }
 
+static int8_t rf_mode = -1;                          /* 0 = Si5351, 1 = synthesizers */
+static uint32_t rf_last;
+
+void rf_off(void) {
+  si_off();
+#ifdef DT_FV2_REVC
+  syn_off();
+#else
+  hmc_enable(0, 0); hmc_enable(1, 0);
+#endif
+  rf_mode = -1;
+  rf_last = 0;
+}
+
 void rf_set_freq(uint32_t f) {
-  static int8_t mode = -1;                           /* 0 = Si5351, 1 = synthesizers */
-  static uint32_t last;
-  if (f == last && mode >= 0) return;                /* already there (one-frequency modes) */
-  last = f;
+  if (f == rf_last && rf_mode >= 0) return;          /* already there (one-frequency modes) */
+  rf_last = f;
   int m = f >= LF_LIMIT;
 #ifdef DT_FV2_REVC
   if (!m) {
-    if (mode != 0) syn_off();
+    if (rf_mode != 0) syn_off();
     si_set(f);
   } else {
     si_off();
@@ -403,8 +435,8 @@ void rf_set_freq(uint32_t f) {
 #endif
   sw_source(f);
   /* settling: the Si5351 follows at once, the synthesizers re-tune their VCO (the original firmware waits 5 ms) */
-  delay_ms(m != mode ? 30 : m ? 6 : 3);
-  mode = (int8_t)m;
+  delay_ms(m != rf_mode ? 30 : m ? 6 : 3);
+  rf_mode = (int8_t)m;
 }
 
 void rf_measure(rf_meas_t *m, uint32_t n) {
@@ -415,23 +447,39 @@ void rf_measure(rf_meas_t *m, uint32_t n) {
   adc_skip(SETTLE); adc_acc(n, &m->ref, &m->lo, &m->hi);
   sw_bridge(SW_DUT);
   adc_skip(SETTLE); adc_acc(n, &m->dut, 0, 0);
+  sw_bridge(SW_PORT2);
+  adc_skip(SETTLE); adc_acc(n, &m->p2, 0, 0);
   m->ok = !adc_dead;
 }
 
-/* Reflection only, for sweeps: reference then test port, back to back */
-int rf_measure_s11(cf_t *g, uint32_t n) {
-  cf_t ref, dut;
+/* Reflection and optional PORT 2 transmission, back to back from one reference */
+int rf_measure_s11_s21(cf_t *s11, cf_t *s21, uint32_t n) {
+  cf_t ref, dut, p2 = {0, 0};
   adc_dead = 0;
   sw_bridge(SW_REF); rd = adc_wr();
   adc_skip(SETTLE); adc_acc(n, &ref, 0, 0);
   sw_bridge(SW_DUT);
   adc_skip(SETTLE); adc_acc(n, &dut, 0, 0);
+  if (s21) {
+    sw_bridge(SW_PORT2);
+    adc_skip(SETTLE); adc_acc(n, &p2, 0, 0);
+  }
   float d = ref.re * ref.re + ref.im * ref.im;
-  if (adc_dead || d <= 0) { g->re = g->im = 0; return 0; }
-  g->re = (dut.re * ref.re + dut.im * ref.im) / d;
-  g->im = (dut.im * ref.re - dut.re * ref.im) / d;
+  if (adc_dead || d <= 0) {
+    s11->re = s11->im = 0;
+    if (s21) s21->re = s21->im = 0;
+    return 0;
+  }
+  s11->re = (dut.re * ref.re + dut.im * ref.im) / d;
+  s11->im = (dut.im * ref.re - dut.re * ref.im) / d;
+  if (s21) {
+    s21->re = (p2.re * ref.re + p2.im * ref.im) / d;
+    s21->im = (p2.im * ref.re - p2.re * ref.im) / d;
+  }
   return 1;
 }
+
+int rf_measure_s11(cf_t *g, uint32_t n) { return rf_measure_s11_s21(g, 0, n); }
 
 float rf_level_db(const cf_t *z, uint32_t n) {
   float mag = sqrtf(z->re * z->re + z->im * z->im);

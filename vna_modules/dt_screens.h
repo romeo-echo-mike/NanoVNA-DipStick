@@ -16,6 +16,22 @@
 #endif
 #endif
 
+#if defined(DT_FV2) && !defined(DT_FV3) && !defined(DT_F1) && !defined(DT_FV2_EXT)
+#define DT_FV2_EXT
+#endif
+#ifdef DT_FV2_EXT
+#ifndef DT_S21
+#define DT_S21
+#endif
+typedef struct {
+  uint32_t cpu_mhz;
+  int vbat_mv;
+  uint8_t xtal_ok, si_ok, adc_ok;
+  float ref10, aux10, p1_10, p2_10;
+  float ref200, aux200, p1_200, p2_200;
+} dt_diag_t;
+#endif
+
 typedef struct {
   const char *name;
   dt_color_t bg, panel, text, strong, muted, para, border, rule, accent, accent_text,
@@ -226,7 +242,11 @@ int dt_chart_hit(const dt_model_t *m, int x, int y);
 
 // Frequency keypad: 3 x 4 grid of 1-9, ".", 0, backspace
 #define DT_KP_LEN     10
+#ifdef DT_FV2
+#define DT_KP_MIN     50000                             // 50 kHz on the NanoVNA-F V2 family
+#else
 #define DT_KP_MIN     10000                             // 10 kHz
+#endif
 #define DT_KP_Y       128
 #define DT_KP_ROW_H   76
 // Key under a touch: '0'-'9', '.', '<' (backspace) or 0 for none

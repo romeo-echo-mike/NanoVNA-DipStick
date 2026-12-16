@@ -7,20 +7,22 @@
 CC      = arm-none-eabi-gcc
 OBJCOPY = arm-none-eabi-objcopy
 SIZE    = arm-none-eabi-size
-DEFS    = -DDT_V2 -DDT_FV2 -DDT_SCALE2=3
+DEFS    = -DDT_V2 -DDT_FV2 -DDT_SCALE2=3 -DDT_NATIVE_RGB565
+CPUFLAGS = -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard
 BOARD   = FV2
 LD      = link.ld
 ifeq ($(REVC),1)
 DEFS   += -DDT_FV2_REVC
+CPUFLAGS = -mcpu=cortex-m3
 BOARD   = FV2-RevC
 LD      = link_revc.ld
 endif
 RF      = rf.c
-CFLAGS  = -mcpu=cortex-m3 -mthumb -O2 -ffunction-sections -fdata-sections -fno-strict-aliasing \
+CFLAGS  = $(CPUFLAGS) -mthumb -O2 -ffunction-sections -fdata-sections -fno-strict-aliasing \
           -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable -std=gnu11 $(DEFS) -I. -I.. -I../vna_modules
 LDFLAGS = -T $(LD) -nostartfiles -Wl,--gc-sections -specs=nano.specs -specs=nosys.specs
 SRCS    = dipstick.c hw.c $(RF) startup.c dt_fonts_x15.c ../vna_modules/dt_screens.c ../vna_modules/dt_gfx.c
-VERSION = V0.17
+VERSION = V2.0
 OUT     = build/NanoVNA-$(BOARD)_DipStick-$(VERSION)
 V3VERSION = V0.2
 ifeq ($(V3),1)

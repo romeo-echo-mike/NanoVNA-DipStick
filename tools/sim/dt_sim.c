@@ -19,7 +19,12 @@
 typedef uint32_t freq_t;
 typedef uint32_t systime_t;
 #define SWEEP_POINTS_MAX 201
-#ifdef DT_V2
+#if defined(DT_FV2) && !defined(DT_FV3) && !defined(DT_F1) && !defined(DT_FV2_EXT)
+#define DT_FV2_EXT
+#endif
+#if defined(DT_FV2) && !defined(DT_FV2_REVC)
+#define SAVEAREA_MAX 8
+#elif defined(DT_V2)
 #define SAVEAREA_MAX 5        // the NanoVNA V2_2 port's slots
 #else
 #define SAVEAREA_MAX 7
@@ -37,8 +42,18 @@ typedef uint32_t systime_t;
 #define __LCD_BRIGHTNESS__
 enum { ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW };
 #define SWEEP_POINTS_MIN 21
+#ifdef DT_FV2
+#define FREQUENCY_MIN 50000U
+#define FREQUENCY_MAX 3000000000U
+#ifdef DT_FV2_REVC
+#define RF_LF_LIMIT 138000000U
+#else
+#define RF_LF_LIMIT 135000000U
+#endif
+#else
 #define FREQUENCY_MIN 600
 #define FREQUENCY_MAX 2700000000U
+#endif
 enum { TRC_LOGMAG = 0, TRC_SMITH = 3, TRC_SWR = 6, TRC_R = 9, TRC_X = 10 };
 #define MEASURE_NONE 0
 #define MEASURE_DT_ANALYZER 7
@@ -88,9 +103,13 @@ typedef struct { freq_t lo, hi; const char *name; } dt_band_t;
 #define DT_BAND_VU_FIRST   10
 #define DT_BAND_LORA_FIRST 16
 #define DT_BAND_SVC_FIRST  19
+#if !defined(DT_V2) || defined(DT_FV2)
+#define DT_CUSTOM_RANGE         // Custom range on H4 and F V2
+#endif
+#if !defined(DT_V2) || defined(DT_FV2_EXT)
+#define DT_S21                  // PORT 2 screens on H4 and F V2
+#endif
 #ifndef DT_V2
-#define DT_CUSTOM_RANGE         // as nanovna.h: the H4 has the custom range, the ports do not yet
-#define DT_S21                  // and the PORT 2 screens
 #define DT_BUILD_DAY "2026-12-15"   // the build time, as the Makefile gives it to the H4. Fixed here,
 #define DT_BUILD_HM "20:07"         // so the About fingerprints do not change with the clock
 #endif
@@ -428,6 +447,34 @@ static void sim_flash_write(const void *buf) { memcpy(fake_flash, buf, DT_RESULT
 #define DT_SAVED_WRITE(buf) sim_flash_write(buf)
 #define main dt_unused_main
 // Real firmware sources
+#ifdef DT_FV2
+#include "../../vna_modules/dt_screens.h"
+static uint8_t sim_sound_mode;
+static uint32_t sim_sound_clicks, sim_sound_hz;
+static uint8_t dt_sound_get(void) { return sim_sound_mode; }
+static void dt_sound_step(void) { sim_sound_mode = (uint8_t)((sim_sound_mode + 1) % 3); sim_sound_hz = 0; }
+static void dt_sound_click(void) { if (sim_sound_mode) sim_sound_clicks++; }
+static void dt_sound_swr(float s, bool on) {
+  if (!on || sim_sound_mode != 2 || !(s >= 1.0f && s < 20.0f)) { sim_sound_hz = 0; return; }
+  float c = s < 1.0f ? 1.0f : s > 5.0f ? 5.0f : s;
+  sim_sound_hz = (uint32_t)(400.0f + (c - 1.0f) * 500.0f);
+}
+#endif
+#ifdef DT_FV2_EXT
+static bool sim_sg_on; static freq_t sim_sg_freq;
+static void dt_hw_siggen(freq_t hz, bool on) { sim_sg_on = on; sim_sg_freq = on ? hz : 0; }
+static void dt_hw_diag(dt_diag_t *d) {
+  memset(d, 0, sizeof *d);
+#ifdef DT_FV2_REVC
+  d->cpu_mhz = 84;
+#else
+  d->cpu_mhz = 168;
+#endif
+  d->vbat_mv = 3950; d->xtal_ok = d->si_ok = d->adc_ok = 1;
+  d->ref10 = -12.0f; d->aux10 = -18.0f; d->p1_10 = -15.0f; d->p2_10 = -68.0f;
+  d->ref200 = -14.0f; d->aux200 = -20.0f; d->p1_200 = -16.0f; d->p2_200 = -64.0f;
+}
+#endif
 #include "../../vna_modules/dt_analyzer.c"
 #include "../../vna_modules/dt_ui.c"
 #undef main
@@ -436,7 +483,7 @@ static void sim_flash_write(const void *buf) { memcpy(fake_flash, buf, DT_RESULT
 // Test driver
 //------------------------------------------------------------------------------
 static int fails, shot_n;
-static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "CAL_SETUP", "CAL_STEP", "CAL_DONE", "SETTINGS", "ABOUT", "SAVED", "TUNE", "KEYPAD", "CHART", "CABLE", "HELP", "CABLE_TBL", "COAXT", "ADV", "CUSTOM"};
+static const char *view_name[] = {"MENU", "CHECK", "MULTI", "GROUPS", "BANDS", "CAL_SETUP", "CAL_STEP", "CAL_DONE", "SETTINGS", "ABOUT", "SAVED", "TUNE", "KEYPAD", "CHART", "CABLE", "HELP", "CABLE_TBL", "COAXT", "ADV", "CUSTOM", "FILTER", "CHOKE", "SIGGEN", "DIAG"};
 
 // Every soft-key label must be drawable in the key font (dt_screens.c soft_keys: dt_font_bodyb).
 // The fonts are subsets (tools/dtfont.py), and a character outside the subset has an empty glyph,
@@ -642,6 +689,8 @@ static void fv2_callsign(void) {
   cs_mkdisk(0, "CALLSIG2TXT", ex, strlen(ex)); expect("another file is not shown", cs_is(""));
   cs_file(fifty, 50); { char w[51]; memcpy(w, fifty, 50); w[50] = 0; expect("50 characters are shown", cs_is(w)); }
   cs_file(fifty, 51); expect("51 are not", cs_is(""));
+  { const char *pad = "  N0CALL   EXAMPLE  \r\n                              ";
+    cs_file(pad, strlen(pad)); expect("51+ bytes with whitespace trimming to <=50 chars is shown", cs_is("N0CALL EXAMPLE")); }
   cs_file("", 0); expect("an empty file shows nothing", cs_is(""));
   { const char *t = "\xEF\xBB\xBF N0CALL\r\nAl\xC3\xA9x\t\x01 X\r\n"; cs_file(t, strlen(t));
     expect("BOM, line breaks and accents are cleaned up", cs_is("N0CALL Alx X")); }
@@ -682,12 +731,22 @@ static int dt_sim_fv2(void) {
   attached = PART_SHORT; push(); expect("...the SHORT step catches it", U.cal_warn == 4);
   snap("fv2_cal_open_was_load");
   dt_go(V_CAL_SETUP, 0); dt_select();
+  attached = PART_LOAD; push(); attached = PART_SHORT; push();
+  expect("LOAD then SHORT is caught at step 1", U.cal_warn == 4);
+  keyl("IGNORE"); attached = PART_OPEN; push();
+  expect("swapped LOAD-SHORT-OPEN is also caught on LOAD step", U.cal_warn == 4);
+  dt_go(V_CAL_SETUP, 0); dt_select();
   attached = PART_OPEN; push();
   attached = PART_OPEN; push(); expect("OPEN again on the SHORT step is caught", U.cal_warn == 1);
   snap("fv2_cal_wrong_part");
-  attached = PART_SHORT; push(); attached = PART_LOAD; push(); expect_view(V_CAL_DONE, -1);
-  expect("HF saved to slot 0", slot_used[0] && slots[0]._cal_frequency0 == 1500000);
+  thru_auto_skip = 0;
+  attached = PART_SHORT; push(); attached = PART_LOAD; push();
+  expect("LOAD finishes step 2 and asks for THRU", U.view == V_CAL_STEP && U.cal_step == 3);
+  attached = PART_THRU; push();
+  expect_view(V_CAL_DONE, -1);
+  expect("HF saved to slot 0 with THRU term", slot_used[0] && slots[0]._cal_frequency0 == 1500000 && (slots[0]._cal_status & CALSTAT_ET));
   snap("fv2_cal_done");
+  thru_auto_skip = 1;
   fv2_cal(1); expect("VHF/UHF saved to slot 1", slot_used[1]);
   fv2_cal(2); expect("LoRa/33cm saved to slot 2", slot_used[2]);
   fv2_cal(3); expect("1 to 3 GHz saved to slot 3", slot_used[3] && slots[3]._cal_frequency0 == 1000000000U);
@@ -773,15 +832,78 @@ static int dt_sim_fv2(void) {
   snap("fv2_coaxt_result");
   attached = PART_ANTENNA;
 
+  printf("Custom range\n");
+  dt_go(V_GROUPS, DT_GROUPS); push(); expect_view(V_CUSTOM, 0);
+  push(); strcpy(U.kp, "40"); keyl("MHz"); expect_view(V_CUSTOM, 1);
+  push(); strcpy(U.kp, "41"); keyl("MHz"); expect_view(V_CUSTOM, 2);
+  push();
+  expect("uncovered 40-41 MHz opens Calibrate on This band only", U.view == V_CAL_SETUP && U.sel == DT_CAL_PRESETS);
+  dt_select();
+  attached = PART_OPEN; push(); attached = PART_SHORT; push(); attached = PART_LOAD; push();
+  expect("custom band-only calibration saved", dt_band_cal_slot(DT_BAND_CUSTOM) >= 0);
+  expect_view(V_CAL_DONE, -1);
+  keyl("ANTENNA CHECK"); loop_once(); dt_build_model();
+  expect("Custom range runs Antenna Check", U.view == V_CHECK && dt_band == DT_BAND_CUSTOM);
+  snap("fv2_custom_check");
+
+  printf("PORT 2 (Loss/Gain, Filter Check, Choke Check)\n");
+  dt_select_band(5); dt_band = 5;
+  dt_go(V_ADV, A_LOSS); push(); expect_view(V_CHART, -1);
+  attached = PART_FLAT; flat_db = -10.0; loop_once(); dt_build_model();
+  expect("Loss / Gain measures -10 dB attenuator", M.chart == DT_CHART_LOSS && fabsf(M.loss_mk + 10.0f) < 0.2f);
+  snap("fv2_loss_gain");
+  keyl("BACK");
+  dt_select_band(3); dt_band = 3;
+  dt_go(V_ADV, A_FILTER); push(); expect_view(V_FILTER, -1);
+  attached = PART_BPF; keyl("MEASURE"); dt_build_model();
+  expect("Filter Check identifies band-pass filter", U.fl_state == 1 && U.fl.type == DT_FILT_BAND);
+  snap("fv2_filter_bpf");
+  keyl("BACK");
+  dt_go(V_ADV, A_CHOKE); push(); expect_view(V_CHOKE, -1);
+  attached = PART_CHOKE; keyl("MEASURE"); dt_build_model();
+  expect("Choke Check sees > 30 dB choke on 20m", U.multi_state[5] == 1 && U.multi_swr[5] <= -30.0f);
+  snap("fv2_choke");
+  attached = PART_ANTENNA;
+
+  printf("Signal Generator and RF Self-Test\n");
+  dt_select_band(5); dt_band = 5;
+  dt_go(V_ADV, A_SIGGEN); push(); expect_view(V_SIGGEN, -1);
+  expect("Signal Generator starts OFF", !U.sg_on && !sim_sg_on);
+  U.kp[0] = 0; U.kp_err = NULL; U.kp_target = 4; dt_go(V_KEYPAD, 0);
+  strcpy(U.kp, "145.5"); keyl("MHz");
+  expect("Signal Generator keypad sets 145.500 MHz", U.view == V_SIGGEN && U.sg_freq == 145500000U);
+  keyl("ON"); dt_build_model();
+  expect("Signal Generator turns ON at 145.500 MHz (Synthesizer)", U.sg_on && sim_sg_on && sim_sg_freq == 145500000U);
+  snap("fv2_siggen");
+  keyl("BACK"); expect("leaving Signal Generator turns RF OFF", U.view == V_ADV && !U.sg_on && !sim_sg_on);
+  dt_go(V_ADV, A_DIAG); push(); expect_view(V_DIAG, -1); dt_build_model();
+  expect("RF Self-Test completes and passes", U.diag_have && M.n_items == 7 && M.note && strstr(M.note, "PASS:") != NULL);
+  snap("fv2_diag");
+  keyl("BACK");
+
   printf("Settings and About\n");
   dt_go(V_SETTINGS, 0); dt_build_model();
   { int other = 0;
     for (int i = 0; i < M.n_items; i++)
-      if (strstr(M.items[i].label, "SD") || !strcmp(M.items[i].label, "Brightness") || !strcmp(M.items[i].label, "Generator chip") ||
-          !strcmp(M.items[i].label, "Screen") || !strcmp(M.items[i].label, "Firmware update")) other++;
-    expect("six settings, none for hardware the F V2 lacks", M.n_items == 6 && other == 0); }
+      if (strstr(M.items[i].label, "SD") || !strcmp(M.items[i].label, "Generator chip") || !strcmp(M.items[i].label, "Firmware update")) other++;
+    expect("nine settings (Brightness, Screen, Sound), none for SD/GEN/DFU", M.n_items == 9 && other == 0); }
   expect("touch calibration is the F V2's own", !strcmp(M.items[S_TOUCH].value, "3 crosses"));
   snap("fv2_settings");
+  dt_go(V_SETTINGS, S_BRIGHT); push();
+  expect("Brightness adjusts PWM", brightness_set != 70);
+  dt_go(V_SETTINGS, S_SCREEN); push(); dt_build_model();
+  expect("Screen toggles to Flipped", (DT_CFG_FLAGS & DT_FLAG_ROT_ALT) && !strcmp(M.items[S_SCREEN].value, "Flipped"));
+  { q_touch_x = DT_H - 1 - (DT_KEYS_Y + 16); q_touch_y = 280; q_touch_phase = 1;
+    operation_requested |= OP_TOUCH; dt_ui_input(); loop_once();
+    expect_view(V_MENU, M_SETTINGS); }
+  dt_go(V_SETTINGS, S_SCREEN); push();
+  expect("Screen restores Ports on top", !(DT_CFG_FLAGS & DT_FLAG_ROT_ALT));
+  dt_go(V_SETTINGS, S_SOUND); push(); dt_build_model(); expect("Sound -> Clicks", !strcmp(M.items[S_SOUND].value, "Clicks"));
+  push(); dt_build_model(); expect("Sound -> Tune SWR", !strcmp(M.items[S_SOUND].value, "Tune SWR"));
+  dt_select_band(5); dt_band = 5; dt_go(V_MENU, M_TUNE); push(); loop_once();
+  expect("Tune SWR plays live audio pitch", sim_sound_hz >= 400);
+  keyl("MENU"); expect("leaving Tune silences audio", sim_sound_hz == 0);
+  sim_sound_mode = 0;
   dt_go(V_ABOUT, 0); dt_build_model();
 #ifdef DT_FV2_REVC
   expect("About names the F V2 revision", strstr(M.version, "Rev.C") != NULL);
@@ -792,6 +914,14 @@ static int dt_sim_fv2(void) {
     expect("About shows the screen ID once the port has read it", strstr(M.version, DT_FV2_NAME) && strstr(M.version, DT_FV2_VERSION) && strstr(M.version, "LCD 008000"));
     snap("fv2_about_lcd_id"); }
   help_pages();
+  { static const int ev[] = {V_CUSTOM, V_FILTER, V_CHOKE, V_SIGGEN, V_DIAG};
+    for (unsigned i = 0; i < sizeof ev / sizeof ev[0]; i++) {
+      U.help_from = ev[i]; U.view = V_HELP; dt_render();
+      expect("extra F V2 help page fits cleanly", !dt_gfx_overflow() && !dt_help_clipped);
+    }
+    U.chart = DT_CHART_LOSS; U.help_from = V_CHART; U.view = V_HELP; dt_render();
+    expect("Loss / Gain help page fits cleanly", !dt_gfx_overflow() && !dt_help_clipped);
+    U.chart = DT_CHART_SWR; }
   dt_go(V_MENU, 0); U.help_from = V_MENU; U.view = V_HELP; dt_build_model();
   expect("main menu help talks about the keys, and no starter calibrations", M.note && strstr(M.note, "middle key") && !strstr(M.note, "STARTER"));
   U.help_from = V_SETTINGS; dt_build_model();

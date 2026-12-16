@@ -368,7 +368,7 @@ static int graph_x(const dt_model_t *m, uint32_t f) {
 // say NO CAL where the verdict (GOOD, OK, HIGH) would be, and Tune's meter bar is gray too. Such a
 // reading can be low or high whatever the antenna is (TrashHauler, #147: 23cm read "1.42 GOOD"
 // with nothing calibrated). The H4 for now; the other models keep their screens.
-#ifndef DT_V2
+#if !defined(DT_V2) || defined(DT_FV2)
 #define DT_ROUGH(m) ((m)->uncal)
 #else
 #define DT_ROUGH(m) 0
@@ -786,8 +786,13 @@ static void build_cal_done(const dt_model_t *m) {
     dt_text(80, 40, &dt_font_title, T->warn, DT_LEFT, "Not saved");
     dt_text(80, 76, &dt_font_small, T->muted, DT_LEFT, "Measured, but flash didn't keep it");
     wrap(18, 112, DT_W - 36, &dt_font_body, T->para,
+#ifdef DT_V2
+         "The calibration works until you switch off, but it did not save. Try once more; if it fails again, please open an issue on GitHub.",
+#else
          "The calibration works until you switch off, but it did not save. On H4s whose chip reports 128 KB of flash, "
-         "the upper flash is not guaranteed. Try once more; if it fails again, please open an issue on GitHub.", 18);
+         "the upper flash is not guaranteed. Try once more; if it fails again, please open an issue on GitHub.",
+#endif
+         18);
     soft_keys(m);
     return;
   }
@@ -924,6 +929,13 @@ static void smith_circle(float cx, float cy, float rad, int n, dt_color_t c) {
   dt_polyline(p, k, 1, c);
 }
 
+static void smith_clamp(float gr, float gi, int16_t *px, int16_t *py) {
+  if (!(gr == gr) || !(gi == gi)) { *px = SM_CX; *py = SM_CY; return; }
+  float r2 = gr * gr + gi * gi;
+  if (r2 > 1.0f) { float inv = 1.0f / sqrtf(r2); gr *= inv; gi *= inv; }
+  *px = smith_px(gr); *py = smith_py(gi);
+}
+
 static void build_smith(const dt_model_t *m) {
   // Grid: outer circle, R = 0.5, 1, 2 circles, X = +-0.5, 1, 2 arcs, real axis
   smith_circle(0, 0, 1, 48, T->border);
@@ -944,9 +956,10 @@ static void build_smith(const dt_model_t *m) {
   dt_text(SM_CX + SM_R - 2, SM_CY + 3, &dt_font_small, T->muted, DT_RIGHT, "open");
   // Trace and marker
   if (m->chart_n >= 2) {
-    for (int i = 0; i < m->chart_n; i++) { dt_pts[2 * i] = smith_px(m->ca[i]); dt_pts[2 * i + 1] = smith_py(m->cb[i]); }
+    for (int i = 0; i < m->chart_n; i++) smith_clamp(m->ca[i], m->cb[i], &dt_pts[2 * i], &dt_pts[2 * i + 1]);
     dt_polyline(dt_pts, m->chart_n, 2, T->trace_color);
-    int mx = smith_px(m->ca[m->mk]), my = smith_py(m->cb[m->mk]);
+    int16_t mx, my;
+    smith_clamp(m->ca[m->mk], m->cb[m->mk], &mx, &my);
     dt_rect(mx - 4, my - 4, 9, 9, T->strong);
     dt_rect(mx - 2, my - 2, 5, 5, T->bg);
   }

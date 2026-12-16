@@ -23,6 +23,7 @@
 #include "hw.h"
 #include "rf.h"
 #include "dt_gfx.h"
+#include "dt_screens.h"
 
 //------------------------------------------------------------------------------
 // The NanoVNA-D names DipStick is written against
@@ -31,7 +32,13 @@ typedef uint32_t freq_t;
 typedef uint32_t systime_t;
 #define SWEEP_POINTS_MAX 201
 #define SWEEP_POINTS_MIN 21
+#if defined(DT_FV2_EXT) && !defined(DT_FV2_REVC)
+#define SAVEAREA_MAX 8
+#else
 #define SAVEAREA_MAX 5
+#endif
+#define DT_CUSTOM_RANGE
+#define __LCD_BRIGHTNESS__
 #define TRACES_MAX 4
 #define LCD_WIDTH 480                       // the layout grid on its side: touch_position() answers in this
 #define LCD_HEIGHT 320
@@ -67,6 +74,8 @@ enum { TRC_LOGMAG = 0, TRC_SMITH = 3, TRC_SWR = 6, TRC_R = 9, TRC_X = 10 };
 #define ETERM_ED 0                          // directivity, kept where LOAD was read
 #define ETERM_ES 1                          // source match, where OPEN was
 #define ETERM_ER 2                          // reflection tracking, where SHORT was
+#define ETERM_ET 3                          // transmission tracking, where THRU was
+#define ETERM_EX 4                          // isolation, where ISOLN was
 #define CALSTAT_LOAD  0x001
 #define CALSTAT_OPEN  0x002
 #define CALSTAT_SHORT 0x004
@@ -99,6 +108,12 @@ enum { TRC_LOGMAG = 0, TRC_SMITH = 3, TRC_SWR = 6, TRC_R = 9, TRC_X = 10 };
 // Bands, modes and results: as in nanovna.h
 typedef struct { freq_t lo, hi; const char *name; } dt_band_t;
 #define DT_BAND_COUNT     26   // with ADS-B 978 and 1090
+#ifdef DT_CUSTOM_RANGE
+#define DT_BAND_CUSTOM    DT_BAND_COUNT
+#define DT_BANDS_ALL      (DT_BAND_COUNT + 1)
+#else
+#define DT_BANDS_ALL      DT_BAND_COUNT
+#endif
 #define DT_BAND_HF_FIRST    0
 #define DT_BAND_VU_FIRST   10
 #define DT_BAND_LORA_FIRST 16
@@ -106,7 +121,10 @@ typedef struct { freq_t lo, hi; const char *name; } dt_band_t;
 enum { DT_MODE_BAND = 0, DT_MODE_CW, DT_MODE_DIGI, DT_MODE_SSB, DT_MODE_AM, DT_MODE_FM, DT_MODE_COUNT };
 enum { DT_ITU_R1 = 1, DT_ITU_R2 = 2, DT_ITU_R3 = 3 };
 typedef struct { uint8_t flags, stamp; float swr, r, x; freq_t f_dip, bw_lo, bw_hi; } dt_result_t;
-extern const dt_band_t dt_bands[DT_BAND_COUNT];
+extern const dt_band_t dt_bands[DT_BANDS_ALL];
+#ifdef DT_CUSTOM_RANGE
+extern freq_t dt_custom_lo, dt_custom_hi;
+#endif
 extern int8_t dt_mode;
 extern int8_t dt_itu;
 freq_t dt_band_lo(int b);
@@ -114,6 +132,16 @@ freq_t dt_band_hi(int b);
 freq_t dt_band_center(int b);
 void dt_mode_apply(void);
 void dt_itu_apply(int region);
+int  dt_cal_repair(void);
+#ifdef DT_S21
+float dt_s21_db(int i);
+float dt_s21_db_at(freq_t f);
+void  dt_s21_window(int b, int wide, freq_t *lo, freq_t *hi);
+int   dt_s21_slot(freq_t lo, freq_t hi, freq_t wlo, freq_t whi, int need_thru);
+enum { DT_FILT_NOSIG = 1, DT_FILT_FLAT, DT_FILT_BAND, DT_FILT_LOW, DT_FILT_HIGH, DT_FILT_NOTCH };
+typedef struct { uint8_t type; float peak_db, notch_db; freq_t f_peak, f_notch, f_lo, f_hi; } dt_filter_t;
+void  dt_filter_analyze(dt_filter_t *r, float ref);
+#endif
 typedef struct { uint8_t flags; float delay; float loss_lo, loss_hi; freq_t f_lo, f_hi; } dt_cable_t;
 #define DT_CABLE_VALID   0x01
 #define DT_CABLE_SHORT   0x02
@@ -174,7 +202,7 @@ static struct { bool enabled; int type; } trace[TRACES_MAX];
 static int ui_mode = UI_NORMAL;
 static uint16_t operation_requested, redraw_request, last_button;
 static systime_t last_button_down_ticks;
-static uint16_t spi_buffer[SPI_BUFFER_SIZE];
+__attribute__((aligned(4))) uint16_t spi_buffer[SPI_BUFFER_SIZE];
 
 static uint32_t checksum(const void *p, uint32_t len) {
   const uint32_t *w = (const uint32_t *)p;
@@ -200,6 +228,9 @@ static const properties_t *get_properties(int id) {
   return p;
 }
 static bool caldata_verify(int id) { return get_properties(id) != NULL; }
+static void caldata_clear(int id) {
+  if (id >= 0 && id < SAVEAREA_MAX) flash2_erase(SLOT_ADDR(id), FLASH2_SECTOR);
+}
 static int caldata_save(int id) {
   if (id < 0 || id >= SAVEAREA_MAX) return -1;
   current_props.magic = FV2_MAGIC;
@@ -238,14 +269,19 @@ static void chThdSleepMilliseconds(int ms) {
 #define NSAMP_SWEEP 96u                     // 2 ms a reading
 #define NSAMP_CAL   384u                    // 8 ms a reading while calibrating
 #elif defined(DT_FV2_REVC)                  // half the sample rate
-#define NSAMP_SWEEP 450u                    // 0.6 ms a reading
-#define NSAMP_CAL   1500u                   // 2 ms a reading while calibrating
+#define NSAMP_SWEEP 900u                    // 1.2 ms a reading
+#define NSAMP_CAL   2250u                   // 3 ms a reading while calibrating
 #else
-#define NSAMP_SWEEP 900u
-#define NSAMP_CAL   3000u
+#define NSAMP_SWEEP 1800u                   // 1.2 ms a reading
+#define NSAMP_CAL   4500u                   // 3 ms a reading while calibrating
 #endif
 static uint32_t sweep_nsamp = NSAMP_SWEEP;
+static int boot_xtal, boot_rf;
+static bool safe_start, sweep_force_s21;    // left key held at power-on; force PORT 2 during THRU/ISOLN cal
 static void input_poll(void);
+static bool dt_ui_needs_s21(void);
+static bool dt_ui_paused_sweep(void);
+static void dt_apply_rotation(void);
 
 static freq_t getFrequency(int i) {
   int n = sweep_points > 1 ? sweep_points - 1 : 1;
@@ -280,8 +316,13 @@ static void apply_error_term(float d[2], float c[3][2]) {
   d[0] = (mr * er + mi * ei) / sq;
   d[1] = (mi * er - mr * ei) / sq;
 }
+#ifdef DT_FV3
+#define CAL_SPLIT_HZ 23500000u
+#elif !defined(DT_F1)
+#define CAL_SPLIT_HZ RF_LF_LIMIT
+#endif
 // Error terms at f, from the stored calibration's own frequency grid
-static void cal_interpolate(freq_t f, float c[3][2]) {
+static void cal_interpolate(freq_t f, float c[5][2]) {
   int n = cal_sweep_points, i = 0;
   float t = 0;
   if (n < 2 || f <= cal_frequency0) i = 0;
@@ -292,33 +333,83 @@ static void cal_interpolate(freq_t f, float c[3][2]) {
     i = (int)(pos / span);
     t = (float)(uint32_t)(pos % span) / (float)span;
     if (i > n - 2) { i = n - 2; t = 1; }
+#ifdef CAL_SPLIT_HZ
+    freq_t fa = cal_frequency0 + (freq_t)((uint64_t)span * (uint32_t)i / (uint32_t)(n - 1));
+    freq_t fb = cal_frequency0 + (freq_t)((uint64_t)span * (uint32_t)(i + 1) / (uint32_t)(n - 1));
+    if (fa < CAL_SPLIT_HZ && fb >= CAL_SPLIT_HZ) t = f < CAL_SPLIT_HZ ? 0.0f : 1.0f;
+#endif
   }
-  for (int k = 0; k < 3; k++)
+  for (int k = 0; k < 5; k++)
     for (int j = 0; j < 2; j++) {
       float a = cal_data[k][i][j], b = n > 1 ? cal_data[k][i + 1][j] : a;
       c[k][j] = a + (b - a) * t;
     }
 }
 
-// One sweep into measured[0]. Returns false if a key or touch cut it short.
+// One sweep into measured[0] (and measured[1] when PORT 2 is active). Returns false if a key or touch cut it short.
 static bool sweep(bool break_on_operation) {
+  static freq_t avg_f0, avg_f1;
+  static uint16_t avg_pts, avg_cal, avg_have;
+  static bool avg_s21;
   int n = sweep_points;
+  bool want_s21 = sweep_force_s21 || dt_ui_needs_s21();
   bool apply = (cal_status & CALSTAT_APPLY) != 0;
   bool same_grid = cal_frequency0 == frequency0 && cal_frequency1 == frequency1 && cal_sweep_points == n;
+  if (!break_on_operation || frequency0 != avg_f0 || frequency1 != avg_f1 ||
+      (uint16_t)n != avg_pts || cal_status != avg_cal || want_s21 != avg_s21) {
+    avg_f0 = frequency0; avg_f1 = frequency1;
+    avg_pts = (uint16_t)n; avg_cal = cal_status; avg_s21 = want_s21;
+    avg_have = 0;
+  }
   for (int i = 0; i < n; i++) {
     freq_t f = getFrequency(i);
-    cf_t g;
+    cf_t g, g21 = {0, 0};
     rf_set_freq(f);
+#ifdef DT_FV2_EXT
+    rf_measure_s11_s21(&g, want_s21 ? &g21 : NULL, sweep_nsamp);
+#else
     rf_measure_s11(&g, sweep_nsamp);
-    float d[2] = {g.re, g.im};
+#endif
+    float d[2] = {g.re, g.im}, d21[2] = {g21.re, g21.im};
     if (apply) {
-      float c[3][2];
-      if (same_grid) memcpy(c, (float[3][2]){{cal_data[0][i][0], cal_data[0][i][1]}, {cal_data[1][i][0], cal_data[1][i][1]},
-                                             {cal_data[2][i][0], cal_data[2][i][1]}}, sizeof c);
-      else cal_interpolate(f, c);
+      float c[5][2];
+      if (same_grid) {
+        for (int k = 0; k < 5; k++) { c[k][0] = cal_data[k][i][0]; c[k][1] = cal_data[k][i][1]; }
+      } else cal_interpolate(f, c);
       apply_error_term(d, c);
+      if (want_s21) {
+        float mr = d21[0] - c[ETERM_EX][0], mi = d21[1] - c[ETERM_EX][1];
+        d21[0] = mr * c[ETERM_ET][0] - mi * c[ETERM_ET][1];
+        d21[1] = mr * c[ETERM_ET][1] + mi * c[ETERM_ET][0];
+      }
+#if defined(DT_FV2_REVC) && !defined(DT_F1)
+      // Rev.C: the raw reading comes out with its phase mirrored (issue #116: an open stub read
+      // inductive, the Smith trace turned the wrong way, Cable Check read 0.00 m). The three
+      // calibration parts are all on the real axis, so a calibration taken from mirrored readings
+      // gives the mirror image of the true reflection: turn it back here. Raw and saved calibration
+      // data are left as they are, so calibrations taken with earlier builds stay good.
+      d[1] = -d[1];
+      if (want_s21) d21[1] = -d21[1];
+#endif
+    }
+    if (break_on_operation && (uint16_t)i < avg_have) {
+      float dr = d[0] - measured[0][i][0], di = d[1] - measured[0][i][1];
+      if (dr * dr + di * di < 0.0064f) {      // steady reading (< 0.08 step): smooth complex noise
+        d[0] = measured[0][i][0] + 0.30f * dr;
+        d[1] = measured[0][i][1] + 0.30f * di;
+      }
+      if (want_s21) {
+        float tr = d21[0] - measured[1][i][0], ti = d21[1] - measured[1][i][1];
+        if (tr * tr + ti * ti < 0.0064f) {
+          d21[0] = measured[1][i][0] + 0.30f * tr;
+          d21[1] = measured[1][i][1] + 0.30f * ti;
+        }
+      }
     }
     measured[0][i][0] = d[0]; measured[0][i][1] = d[1];
+    if (want_s21) { measured[1][i][0] = d21[0]; measured[1][i][1] = d21[1]; }
+    if (break_on_operation && avg_have <= (uint16_t)i) avg_have = (uint16_t)(i + 1);
+    if ((i & 15) == 0) (void)now_ms();
     if (break_on_operation) {
       input_poll();
       if (operation_requested) return false;
@@ -364,32 +455,56 @@ static void eterm_calc_er(int sign) {
   cal_status &= ~CALSTAT_SHORT;
   cal_status |= CALSTAT_ER;
 }
+static void eterm_calc_et(void) {
+  for (int i = 0; i < sweep_points; i++) {
+    float etr = cal_data[CAL_THRU][i][0] - cal_data[CAL_ISOLN][i][0];
+    float eti = cal_data[CAL_THRU][i][1] - cal_data[CAL_ISOLN][i][1];
+    float sq = etr * etr + eti * eti;
+    if (sq <= 0) sq = 1e-12f;
+    cal_data[ETERM_ET][i][0] =  etr / sq;
+    cal_data[ETERM_ET][i][1] = -eti / sq;
+  }
+  cal_status &= ~CALSTAT_THRU;
+  cal_status |= CALSTAT_ET;
+}
 static void cal_collect(int type) {
   static const struct { uint16_t set, clr; } how[] = {
     [CAL_LOAD]  = {CALSTAT_LOAD,  (uint16_t)~(CALSTAT_APPLY)},
     [CAL_OPEN]  = {CALSTAT_OPEN,  (uint16_t)~(CALSTAT_ES | CALSTAT_ER | CALSTAT_APPLY)},
     [CAL_SHORT] = {CALSTAT_SHORT, (uint16_t)~(CALSTAT_ES | CALSTAT_ER | CALSTAT_APPLY)},
+    [CAL_THRU]  = {CALSTAT_THRU,  (uint16_t)~(CALSTAT_ET | CALSTAT_APPLY)},
+    [CAL_ISOLN] = {CALSTAT_ISOLN, (uint16_t)~(CALSTAT_ET | CALSTAT_APPLY)},
   };
-  if (type < 0 || type > CAL_SHORT) return;            // one port: no THRU or ISOLATION here
+#ifdef DT_S21
+  if (type < 0 || type > CAL_ISOLN) return;
+#else
+  if (type < 0 || type > CAL_SHORT) return;
+#endif
   if (cal_frequency0 != frequency0 || cal_frequency1 != frequency1 || cal_sweep_points != sweep_points) {
     cal_status = 0;
     cal_frequency0 = frequency0; cal_frequency1 = frequency1; cal_sweep_points = sweep_points;
   }
   cal_status &= how[type].clr;
   cal_status |= how[type].set;
+  bool s21 = type == CAL_THRU || type == CAL_ISOLN;
+  sweep_force_s21 = s21;
   sweep_nsamp = NSAMP_CAL;
   sweep(false);                                        // APPLY is off: raw readings
   sweep_nsamp = NSAMP_SWEEP;
-  memcpy(cal_data[type], measured[0], sizeof measured[0]);
+  sweep_force_s21 = false;
+  memcpy(cal_data[type], measured[s21 ? 1 : 0], sizeof measured[0]);
 }
 static void cal_done(void) {
-  if (!(cal_status & CALSTAT_LOAD)) eterm_set(ETERM_ED, 0, 0);
+  if (!(cal_status & CALSTAT_LOAD))  eterm_set(ETERM_ED, 0, 0);
+  if (!(cal_status & CALSTAT_ISOLN)) eterm_set(ETERM_EX, 0, 0);
   if ((cal_status & CALSTAT_SHORT) && (cal_status & CALSTAT_OPEN)) { eterm_calc_es(); eterm_calc_er(-1); }
   else if (cal_status & CALSTAT_OPEN) {
     memcpy(cal_data[CAL_SHORT], cal_data[CAL_OPEN], sizeof cal_data[0]);
     cal_status &= ~CALSTAT_OPEN;
     eterm_set(ETERM_ES, 0, 0); eterm_calc_er(1);
   } else if (cal_status & CALSTAT_SHORT) { eterm_set(ETERM_ES, 0, 0); eterm_calc_er(-1); }
+  if (cal_status & CALSTAT_THRU) eterm_calc_et();
+  if (!(cal_status & CALSTAT_ET)) eterm_set(ETERM_ET, 1.0f, 0.0f);
   cal_status |= CALSTAT_APPLY;
 }
 
@@ -419,9 +534,9 @@ static void set_trace_enable(int t, bool e) { trace[t].enabled = e; }
 static void plot_set_measure_mode(int m) { (void)m; }
 static void request_to_redraw(int f) { redraw_request |= (uint16_t)f; }
 static void si5351_set_band_mode(uint16_t t) { (void)t; }
-static void lcd_set_rotation(uint8_t r) { (void)r; }
+static void lcd_set_rotation(uint8_t r) { lcd_set_orient(r == 1); }
 static void lcd_set_flip(bool f) { (void)f; }
-static void lcd_setBrightness(int b) { (void)b; }        // backlight is simply on for now
+static void lcd_setBrightness(int b) { lcd_brightness(b); }
 static void ui_mode_normal(void) { ui_mode = UI_NORMAL; }
 
 //------------------------------------------------------------------------------
@@ -436,7 +551,11 @@ static int adc_vbat_read(void) {
 
 // The layout is 480 x 798 real pixels on a 480 x 800 panel: centred, the edge colours carried into the one-line margins
 #define UI_Y0 ((LCD_H - DT_DH) / 2)
+#ifdef DT_NATIVE_RGB565
+static uint16_t unswap(uint16_t v) { return v; }
+#else
 static uint16_t unswap(uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); }
+#endif
 static void lcd_bulk(int x, int y, int w, int h) {
   if (y == 0) fill(0, 0, LCD_W, UI_Y0, unswap(spi_buffer[w - 1]));      // top right: the status bar's own colour
   lcd_blit_swapped(x, UI_Y0 + y, w, h, spi_buffer);
@@ -521,6 +640,7 @@ static void cross(int x, int y, uint16_t c) { fill(x - 24, y - 2, 49, 5, c); fil
 static void ui_touch_cal_exec(void) {
   static const int16_t tx[3] = {TC_X0, TC_X1, TC_X0}, ty[3] = {TC_Y0, TC_Y0, TC_Y1};
   int raw[3][2];
+  lcd_set_orient(0);
   fill(0, 0, LCD_W, LCD_H, C_BG);
   text(LCD_W / 2, 300, &dt_font_big, C_ACCENT, C_BG, 1, "Touch calibration");
   text(LCD_W / 2, 350, &dt_font_body, C_TEXT, C_BG, 1, "Touch the centre of each yellow cross");
@@ -536,17 +656,17 @@ static void ui_touch_cal_exec(void) {
   }
   for (int s = 0; s < 3; s++) {
     cross(tx[s], ty[s], C_ACCENT);
-    int held = 0, x = 0, y = 0;
+    int held = 0, x = 0, y = 0, sx = 0, sy = 0;
     while (held < 8) {
       if (buttons()) { while (buttons()) chThdSleepMilliseconds(10); goto out; }
       int rx, ry;
       if (touch_raw(&rx, &ry)) {
-        if (held && (abs(rx - x) > 120 || abs(ry - y) > 120)) held = 0;
-        x = rx; y = ry; held++;
-      } else held = 0;
+        if (held && (abs(rx - x) > 120 || abs(ry - y) > 120)) { held = 0; sx = sy = 0; }
+        x = rx; y = ry; sx += rx; sy += ry; held++;
+      } else { held = 0; sx = sy = 0; }
       chThdSleepMilliseconds(8);
     }
-    raw[s][0] = x; raw[s][1] = y;
+    raw[s][0] = sx / 8; raw[s][1] = sy / 8;
     cross(tx[s], ty[s], C_GOOD);
     int rx, ry;
     while (touch_raw(&rx, &ry)) chThdSleepMilliseconds(10);
@@ -557,14 +677,20 @@ static void ui_touch_cal_exec(void) {
     int swap = abs(raw[1][0] - raw[0][0]) < abs(raw[1][1] - raw[0][1]);
     int ux = swap ? 1 : 0, uy = swap ? 0 : 1;
     int bx = raw[1][ux] - raw[0][ux], by = raw[2][uy] - raw[0][uy];
-    if (abs(bx) > 400 && abs(by) > 400) {
+    if (abs(bx) > 400 && abs(by) > 400 &&
+        abs(raw[2][ux] - raw[0][ux]) < abs(bx) / 2 && abs(raw[1][uy] - raw[0][uy]) < abs(by) / 2) {
       config.touch[0] = swap; config.touch[1] = raw[0][ux]; config.touch[2] = bx;
       config.touch[3] = raw[0][uy]; config.touch[4] = by;
       config.touch_ok = 1;
       config_save();
+    } else {
+      fill(0, 500, LCD_W, 80, C_BG);
+      text(LCD_W / 2, 520, &dt_font_body, C_BAD, C_BG, 1, "Touch calibration failed - try again");
+      chThdSleepMilliseconds(1200);
     }
   }
 out:
+  dt_apply_rotation();
   last_button = (uint16_t)get_buttons();
   last_button_down_ticks = now_ms();
   request_to_redraw(REDRAW_ALL);
@@ -575,6 +701,52 @@ static void input_poll(void) {
   if (get_buttons() != last_button) operation_requested |= OP_LEVER;
   if (config.touch_ok && touch_raw(&rx, &ry)) operation_requested |= OP_TOUCH;
 }
+
+//------------------------------------------------------------------------------
+// Audio cues (PA10 buzzer), CW Signal Generator, and RF Self-Test
+//------------------------------------------------------------------------------
+static uint8_t dt_sound_get(void) { return config._spare & 3u; }
+static void dt_sound_step(void) {
+  uint8_t m = (uint8_t)(((config._spare & 3u) + 1u) % 3u);
+  config._spare = (uint8_t)((config._spare & ~3u) | m);
+  buzzer_tone(0);
+  if (m) { buzzer_tone(1200); delay_ms(12); buzzer_tone(0); }
+}
+static void dt_sound_click(void) {
+  if (config._spare & 3u) { buzzer_tone(1400); udelay(2500); buzzer_tone(0); }
+}
+static void dt_sound_swr(float s, bool on) {
+  if (!on || (config._spare & 3u) != 2u || !(s >= 1.0f && s < 20.0f)) { buzzer_tone(0); return; }
+  float c = s < 1.0f ? 1.0f : s > 5.0f ? 5.0f : s;
+  buzzer_tone((uint32_t)(400.0f + (c - 1.0f) * 500.0f));
+}
+#ifdef DT_FV2_EXT
+static void dt_hw_siggen(freq_t hz, bool on) {
+  if (on) rf_set_freq(hz);
+  else    rf_off();
+}
+static void dt_hw_diag(dt_diag_t *d) {
+  rf_meas_t m;
+  d->cpu_mhz = cpu_hz / 1000000u;
+  d->vbat_mv = bat_pin_mv() * 2;
+  d->xtal_ok = boot_xtal != 0;
+  d->si_ok   = (boot_rf & RF_SI5351_FOUND) != 0;
+  d->adc_ok  = (boot_rf & RF_ADC_RUNNING) != 0;
+  rf_set_freq(10000000u);
+  rf_measure(&m, NSAMP_CAL);
+  d->ref10 = rf_level_db(&m.ref, NSAMP_CAL);
+  d->aux10 = rf_level_db(&m.aux, NSAMP_CAL);
+  d->p1_10 = rf_level_db(&m.dut, NSAMP_CAL);
+  d->p2_10 = rf_level_db(&m.p2,  NSAMP_CAL);
+  rf_set_freq(200000000u);
+  rf_measure(&m, NSAMP_CAL);
+  d->ref200 = rf_level_db(&m.ref, NSAMP_CAL);
+  d->aux200 = rf_level_db(&m.aux, NSAMP_CAL);
+  d->p1_200 = rf_level_db(&m.dut, NSAMP_CAL);
+  d->p2_200 = rf_level_db(&m.p2,  NSAMP_CAL);
+  rf_off();
+}
+#endif
 
 //------------------------------------------------------------------------------
 // The DipStick modules themselves
@@ -590,6 +762,7 @@ void dt_ui_enter(void);
 static void drive_sector(uint32_t sector, uint8_t *buf) { spi_flash_read(sector * 512u, buf, 512); }
 
 //------------------------------------------------------------------------------
+#define SCB_ICSR     REG(0xE000ED04)
 #define SCB_VTOR     REG(0xE000ED08)
 #define SYST_CSR     REG(0xE000E010)
 #define NVIC_ICER(n) REG(0xE000E180 + 4 * (n))
@@ -604,25 +777,31 @@ static void stop(const char *a, const char *b) {
   for (;;) delay_ms(100);
 }
 
-#ifdef DT_FV2_REVC
+extern uint32_t _estack;
 // The processor hit a fault (startup.c comes here on a fresh stack): show where, to be photographed
 __attribute__((noreturn)) void fault_show(const uint32_t *frame) {
   char b[32] = "at ", *p = b + 3;
-  if ((uint32_t)frame >= 0x20000000u && (uint32_t)frame <= 0x2000FFE0u) p = fmt_hex(p, frame[6], 8);
+  if ((uint32_t)frame >= 0x20000000u && (uint32_t)frame <= (uint32_t)&_estack - 32u) p = fmt_hex(p, frame[6], 8);
   memcpy(p, "  cause ", 8);
   fmt_hex(p + 8, REG(0xE000ED28), 8);
   stop("DipStick crashed", b);
   for (;;) {}
 }
-#endif
 
 int main(void) {
   __asm volatile ("cpsid i");
   for (int n = 0; n < 3; n++) { NVIC_ICER(n) = 0xFFFFFFFF; NVIC_ICPR(n) = 0xFFFFFFFF; }
   SYST_CSR = 0;
+  SCB_ICSR = (1u << 25) | (1u << 27);       // nothing left pending from the bootloader (SysTick, PendSV)
   SCB_VTOR = 0x08010000;
+  __asm volatile ("dsb\n isb");
   int xtal = hw_clock_init();
+  boot_xtal = xtal;
   hw_gpio_init();
+#ifdef DT_FV2_EXT
+  delay_ms(2);                              // the key's pull-down has settled
+  safe_start = (buttons() & BTN_LEFT) != 0;
+#endif
   lcd_init();
   dt_fv2_set_lcd(lcd_id);
   time_init();
@@ -632,6 +811,7 @@ int main(void) {
   if (!xtal) stop("Clock crystal not running", "DipStick cannot measure without it.");
   text(LCD_W / 2, 380, &dt_font_big, C_ACCENT, C_BG, 1, "DipStick");
   int rf = rf_init();
+  boot_rf = rf;
   if (!(rf & RF_ADC_RUNNING)) stop("Receiver sampling did not start", "Please report this.");
 #ifdef DT_FV3                               // never run on a real unit: say what was found, for reports
   text(LCD_W / 2, 440, &dt_font_body, C_MUTED, C_BG, 1, "Experimental build for the NanoVNA-F V3");
@@ -653,8 +833,7 @@ int main(void) {
     text(LCD_W / 2, 466, &dt_font_body, m.ok ? C_TEXT : C_BAD, C_BG, 1, m.ok ? b : "Signal check: no samples");
   }
   delay_ms(4000);
-#endif
-#ifdef DT_FV2_REVC
+#elif !defined(DT_FV3)
   if (!(rf & RF_SI5351_FOUND)) {            // carry on: the screens can still be tried
     text(LCD_W / 2, 440, &dt_font_body, C_BAD, C_BG, 1, "Signal source does not answer");
     delay_ms(3000);
@@ -662,6 +841,19 @@ int main(void) {
 #endif
 
   config_load();
+  if (safe_start) {
+    // Left key held at power-on: start in the plainest state, whatever is saved. Nothing is written
+    // to flash here; a setting changed afterwards is saved as usual.
+    config._brightness = 100;
+    DT_CFG_FLAGS_RAW &= (uint8_t)~0x01;     // DT_FLAG_ROT_ALT: screen the usual way up
+    config._spare &= (uint8_t)~3u;          // audio off
+    text(LCD_W / 2, 440, &dt_font_body, C_ACCENT, C_BG, 1, "Safe start");
+    text(LCD_W / 2, 466, &dt_font_body, C_TEXT, C_BG, 1, "Full brightness, screen upright.");
+    text(LCD_W / 2, 492, &dt_font_body, C_MUTED, C_BG, 1, "Let go of the key.");
+    for (int n = 0; n < 1000 && (buttons() & BTN_LEFT); n++) delay_ms(10);
+    delay_ms(1500);
+  }
+  lcd_setBrightness(config._brightness);
   if (load_properties(0)) {                 // like NanoVNA-D: start on the first saved calibration, if there is one
     set_sweep_points(101);
     frequency0 = 13825000; frequency1 = 14525000;
@@ -673,9 +865,14 @@ int main(void) {
 #endif
   dt_ui_start();
   redraw_request = REDRAW_ALL;
+  last_button = (uint16_t)get_buttons();    // a key still held from power-on is not a press
+  last_button_down_ticks = now_ms();
   for (;;) {
-    bool completed = sweep(true);
+    (void)now_ms();
+    bool live = (U.view == V_CHECK || U.view == V_CHART || U.view == V_TUNE) && !dt_ui_paused_sweep();
+    bool completed = live ? sweep(true) : false;
     if (completed) dt_sweep_fresh = true;  // before dt_ui_input(), which may change what is swept
+    if (!live) chThdSleepMilliseconds(10);
     input_poll();
     dt_ui_input();
     operation_requested = OP_NONE;
